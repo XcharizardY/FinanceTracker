@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "url": "https://github.com/XcharizardY/FinanceTracker",
-  "notes": "Initial release."
+  "notes": "Improved layouts, safer autosave and settings persistence, keyboard shortcuts, and a refreshed AI Hub."
 }

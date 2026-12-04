@@ -1,7 +1,7 @@
 """
 Finance Tracker Pro
 
-A modern desktop application built with PyQt6, pandas, and matplotlib.
+A desktop personal finance application built with PyQt6, pandas, and matplotlib.
 """
 
 from __future__ import annotations
@@ -12,22 +12,31 @@ import os
 import sys
 import threading
 import urllib.request
-from typing import Callable, Protocol
+from collections.abc import Callable
+from typing import Protocol
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(SRC_DIR)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import matplotlib.pyplot as plt
 import pandas as pd
 import qtawesome as qta
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-import matplotlib.pyplot as plt
-from PyQt6.QtCore import QDate, QThread, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QIcon, QPixmap
+from PyQt6.QtCore import QDate, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QIcon,
+    QKeySequence,
+    QPixmap,
+    QShortcut,
+)
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QFileDialog,
@@ -41,17 +50,45 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QStatusBar,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
+)
+
+from charts import render_budget_chart, render_overview_charts
+from dialogs import ManageItemsDialog, SettingsDialog, TransactionDialog
+from models import (
+    AUTOSAVE_PATH,
+    COLUMNS,
+    LOGO_PATH,
+    TRANSACTION_TYPES,
+    AppSettings,
+    available_months,
+    compute_account_balances,
+    compute_budget_progress,
+    compute_totals,
+    empty_dataframe,
+    ensure_dtypes,
+    filter_transactions,
+    format_compact_currency,
+    format_currency,
+    format_currency_short,
+    load_settings,
+    merge_transactions,
+    normalize_dataframe,
+    save_settings,
 )
 
 plt.style.use("dark_background")
 
 try:
     import ai_features as _ai_features
-except Exception as exc:  # pragma: no cover - depends on optional dependencies
+except Exception as exc:  # pragma: no cover - depends on optional dependencies  # noqa: BLE001
     _ai_features = None
     AI_IMPORT_ERROR: str | None = str(exc)
 else:
@@ -67,29 +104,31 @@ class AiFeatures(Protocol):
 
     def budget_advice(self, df: pd.DataFrame, budgets: dict[str, float]) -> str: ...
 
-    def chat_assistant(self, df: pd.DataFrame, question: str) -> str: ...
+    def chat_assistant(
+        self,
+        df: pd.DataFrame,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> str: ...
 
     def detect_unusual_spending(self, df: pd.DataFrame) -> str: ...
+
+    def get_ai_status(self) -> tuple[bool, str]: ...
+
+    def load_ai_config(self) -> dict[str, str]: ...
+
+    def save_ai_config(self, api_key: str, model: str, base_url: str = "") -> None: ...
 
 
 ai_features: AiFeatures | None = _ai_features
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 UPDATE_URL = "https://raw.githubusercontent.com/XcharizardY/FinanceTracker/main/data/version.json"
 UPDATE_TIMEOUT_SEC = 5
 
-AUTOSAVE_PATH = os.path.join(PROJECT_ROOT, "data", "autosave.csv")
-LOGO_PATH = os.path.join(PROJECT_ROOT, "assets", "FinanceTracker.png")
-
-COLUMNS = ["Date", "Type", "Category", "Account", "Amount", "Description"]
-DEFAULT_CATEGORY = "Other"
-TRANSACTION_TYPES = ("Income", "Expense")
-
 BRAND_YELLOW = "#FFCC00"
 BRAND_YELLOW_HOVER = "#E6B800"
-
-LINE_COLORS = ["#00c8ff", "#ff4d6d", "#7cff6b"]
-PIE_COLORS = ["#00c8ff", "#ff4d6d", "#ffd166", "#7cff6b", "#b388ff", "#ff8fab"]
+INDEX_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
 UI_STYLE = f"""
 QWidget {{
@@ -103,42 +142,107 @@ QPushButton {{
     background: {BRAND_YELLOW};
     color: #000000;
     font-weight: bold;
-    padding: 8px 14px;
+    padding: 7px 14px;
     border-radius: 6px;
     border: none;
 }}
 QPushButton:hover {{ background: {BRAND_YELLOW_HOVER}; }}
 QPushButton:disabled {{ background: #2a2a2a; color: #666666; }}
 
-QLineEdit, QComboBox, QDateEdit {{
+QPushButton[secondary="true"] {{
+    background: #222222;
+    color: #e0e0e0;
+    border: 1px solid #333333;
+    font-weight: normal;
+}}
+QPushButton[secondary="true"]:hover {{ background: #2c2c2c; color: #ffffff; }}
+
+QPushButton[danger="true"] {{
+    background: #3a1d24;
+    color: #ff8fa3;
+    border: 1px solid #592632;
+    font-weight: bold;
+}}
+QPushButton[danger="true"]:hover {{ background: #4d242e; }}
+
+QPushButton[report="true"] {{
+    background: #1b1b1b;
+    color: #f0f0f0;
+    border: 1px solid #333333;
+    border-left: 3px solid {BRAND_YELLOW};
+    border-radius: 6px;
+    font-weight: bold;
+    text-align: left;
+    padding: 9px 12px;
+}}
+QPushButton[report="true"]:hover {{
+    background: #242424;
+    border-color: {BRAND_YELLOW};
+    border-left: 3px solid {BRAND_YELLOW};
+}}
+
+QCheckBox {{
+    spacing: 8px;
+    color: #cccccc;
+}}
+QCheckBox::indicator {{
+    width: 14px;
+    height: 14px;
+    border: 1px solid #555555;
+    border-radius: 3px;
     background: #1a1a1a;
-    padding: 7px 10px;
+}}
+QCheckBox::indicator:hover {{ border-color: {BRAND_YELLOW}; }}
+QCheckBox::indicator:checked {{
+    background: {BRAND_YELLOW};
+    border-color: {BRAND_YELLOW};
+}}
+
+QLineEdit, QComboBox, QDateEdit, QDoubleSpinBox, QTextEdit {{
+    background: #1a1a1a;
+    padding: 6px 10px;
     border-radius: 5px;
-    border: 1px solid #2a2a2a;
+    border: 1px solid #2c2c2c;
     color: white;
 }}
-QLineEdit:focus, QComboBox:focus, QDateEdit:focus {{
+QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QDoubleSpinBox:focus, QTextEdit:focus {{
     border: 1px solid {BRAND_YELLOW};
 }}
 
-QTableWidget {{
+QTableWidget, QListWidget {{
     background: #161616;
-    border: 1px solid #222;
+    border: 1px solid #242424;
     border-radius: 6px;
-    gridline-color: transparent;
-    selection-background-color: #252525;
+    gridline-color: #1e1e1e;
+    selection-background-color: #262626;
+    alternate-background-color: #191919;
 }}
 QTableWidget::item {{
     padding: 6px;
-    border-bottom: 1px solid #1f1f1f;
+}}
+QListWidget::item {{
+    padding: 5px 6px;
+}}
+QListWidget::item:selected {{
+    background: #2a2a2a;
+    color: {BRAND_YELLOW};
+    border-left: 2px solid {BRAND_YELLOW};
+}}
+QPushButton[secondary="true"]:disabled,
+QPushButton[danger="true"]:disabled,
+QPushButton[report="true"]:disabled {{
+    background: #1b1b1b;
+    color: #555555;
+    border: 1px solid #262626;
+    border-left: 3px solid #444444;
 }}
 QHeaderView::section {{
     background-color: #1e1e1e;
-    padding: 6px;
+    padding: 7px 6px;
     border: none;
-    border-bottom: 2px solid #333;
+    border-bottom: 2px solid #333333;
     font-weight: bold;
-    color: #aaa;
+    color: #aaaaaa;
 }}
 
 QProgressBar {{
@@ -153,7 +257,27 @@ QProgressBar::chunk {{
     background-color: {BRAND_YELLOW};
     border-radius: 5px;
 }}
+
+QStatusBar {{
+    background: #141414;
+    border-top: 1px solid #222222;
+    color: #999999;
+    font-size: 12px;
+}}
 """
+
+
+class NumericTableItem(QTableWidgetItem):
+    """Table item that sorts numerically while displaying formatted text."""
+
+    def __init__(self, display_text: str, numeric_value: float) -> None:
+        super().__init__(display_text)
+        self._numeric_value = numeric_value
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, NumericTableItem):
+            return self._numeric_value < other._numeric_value
+        return super().__lt__(other)
 
 
 class AIWorker(QThread):
@@ -176,42 +300,75 @@ class AIWorker(QThread):
 
 
 class FinanceApp(QWidget):
-    """Main application window and transaction workspace."""
+    """Main application window and multi-page transaction workspace."""
 
     update_available = pyqtSignal(str)
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Finance Tracker Pro")
-        self.resize(1280, 800)
+        self.resize(1340, 840)
+        self.setMinimumSize(1080, 700)
 
         if os.path.exists(LOGO_PATH):
             self.setWindowIcon(QIcon(LOGO_PATH))
 
-        self.df = pd.DataFrame(columns=COLUMNS)
+        self.settings: AppSettings = load_settings()
+        self.df = empty_dataframe()
         self._dirty = False
+        self._undo_stack: list[pd.DataFrame] = []
+        self._chat_history: list[dict[str, str]] = []
         self.ai_thread: AIWorker | None = None
 
-        self.categories = ["Salary", "Food", "Transport", "Entertainment", "Bills", "Other"]
-        self.accounts = ["Cash", "Bank", "Credit Card"]
-        self.budgets = {
-            "Food": 500.0,
-            "Transport": 300.0,
-            "Entertainment": 300.0,
-            "Bills": 1000.0,
-            "Other": 400.0,
-        }
-        self.savings_goal = 5000.0
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(1500)
+        self._autosave_timer.timeout.connect(self.autosave)
 
         self.update_available.connect(self._show_update_available)
         self.init_ui()
-        self.apply_style()
+        self._install_shortcuts()
+        self.setStyleSheet(UI_STYLE)
         self.load_autosave_if_present()
         self.refresh_all()
+        self._refresh_ai_status_ui()
         QTimer.singleShot(0, self.check_for_updates_async)
 
+    # Convenience properties keeping compatibility with existing tests/references
+    @property
+    def categories(self) -> list[str]:
+        return self.settings.categories
+
+    @categories.setter
+    def categories(self, value: list[str]) -> None:
+        self.settings.categories = value
+
+    @property
+    def accounts(self) -> list[str]:
+        return self.settings.accounts
+
+    @accounts.setter
+    def accounts(self, value: list[str]) -> None:
+        self.settings.accounts = value
+
+    @property
+    def budgets(self) -> dict[str, float]:
+        return self.settings.budgets
+
+    @budgets.setter
+    def budgets(self, value: dict[str, float]) -> None:
+        self.settings.budgets = value
+
+    @property
+    def savings_goal(self) -> float:
+        return self.settings.savings_goal
+
+    @savings_goal.setter
+    def savings_goal(self, value: float) -> None:
+        self.settings.savings_goal = value
+
     # ------------------------------------------------------------------
-    # Persistence
+    # Persistence & undo
     # ------------------------------------------------------------------
 
     def load_autosave_if_present(self) -> None:
@@ -219,10 +376,12 @@ class FinanceApp(QWidget):
         if not os.path.exists(AUTOSAVE_PATH):
             return
         try:
-            df = pd.read_csv(AUTOSAVE_PATH)
-            if df.empty:
+            raw_df = pd.read_csv(AUTOSAVE_PATH)
+            if raw_df.empty:
                 return
-            self.df = self._normalize_dataframe(df)
+            default_acc = self.accounts[0] if self.accounts else "Cash"
+            normalized, _ = normalize_dataframe(raw_df, default_account=default_acc)
+            self.df = normalized
             self._dirty = False
             self.sync_categories_accounts_from_data()
         except Exception:  # noqa: BLE001 - a bad autosave must not block startup
@@ -232,90 +391,150 @@ class FinanceApp(QWidget):
         """Persist pending changes without interrupting the user."""
         if not self._dirty:
             return
+        parent = os.path.dirname(AUTOSAVE_PATH)
+        temp_path = f"{AUTOSAVE_PATH}.tmp"
         try:
-            os.makedirs(os.path.dirname(AUTOSAVE_PATH), exist_ok=True)
-            self.df.to_csv(AUTOSAVE_PATH, index=False)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            self.df.to_csv(temp_path, index=False)
+            os.replace(temp_path, AUTOSAVE_PATH)
             self._dirty = False
         except Exception:  # noqa: BLE001 - autosave is best-effort
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
+
+    def save_now(self) -> None:
+        """Force an immediate autosave and report the result."""
+        self._dirty = True
+        self.autosave()
+        if self._dirty:
+            self.status_bar.showMessage("Could not save changes. Check file permissions.", 5000)
+        else:
+            self.status_bar.showMessage("All changes saved.", 3000)
+
+    def _persist_settings(self) -> None:
+        try:
+            save_settings(self.settings)
+        except Exception:  # noqa: BLE001, S110
             pass
+
+    def _push_undo(self) -> None:
+        self._undo_stack.append(self.df.copy())
+        if len(self._undo_stack) > 15:
+            self._undo_stack.pop(0)
+        self.undo_btn.setEnabled(bool(self._undo_stack))
+
+    def undo_last_change(self) -> None:
+        """Revert the transactions DataFrame to its previous snapshot."""
+        if not self._undo_stack:
+            return
+        self.df = self._undo_stack.pop()
+        self.undo_btn.setEnabled(bool(self._undo_stack))
+        self._mark_dirty()
+        self.refresh_all()
+        self.status_bar.showMessage("Reverted last transaction change.", 4000)
+
+    def _mark_dirty(self) -> None:
+        self._dirty = True
+        self._autosave_timer.start()
 
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
 
+    def _install_shortcuts(self) -> None:
+        """Register keyboard shortcuts for common actions."""
+        self._shortcuts: list[QShortcut] = []
+        for sequence, handler in (
+            ("Ctrl+N", self.open_add_transaction_dialog),
+            ("Ctrl+F", self.focus_search),
+            ("Ctrl+S", self.save_now),
+            ("Ctrl+E", self.save_csv),
+            ("Ctrl+1", lambda: self._switch_page(0)),
+            ("Ctrl+2", lambda: self._switch_page(1)),
+            ("Ctrl+3", lambda: self._switch_page(2)),
+            ("Ctrl+4", lambda: self._switch_page(3)),
+        ):
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.activated.connect(handler)
+            self._shortcuts.append(shortcut)
+
+    def focus_search(self) -> None:
+        """Jump to the transaction workspace and focus the search box."""
+        self._switch_page(1)
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+
     def init_ui(self) -> None:
-        """Build the main window layout."""
-        main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
+        """Build the multi-page main window layout."""
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        main_layout.addWidget(self.create_sidebar())
+        body_layout = QHBoxLayout()
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
 
-        content_widget = QWidget()
-        content_layout = QVBoxLayout(content_widget)
-        content_layout.setContentsMargins(25, 25, 25, 25)
-        content_layout.setSpacing(18)
+        body_layout.addWidget(self.create_sidebar())
 
-        content_layout.addLayout(self.create_dashboard())
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._create_overview_page())
+        self.pages.addWidget(self._create_transactions_page())
+        self.pages.addWidget(self._create_budgets_page())
+        self.pages.addWidget(self._create_ai_hub_page())
+        body_layout.addWidget(self.pages, stretch=1)
 
-        goal_container = QVBoxLayout()
-        goal_container.setSpacing(6)
+        root_layout.addLayout(body_layout, stretch=1)
 
-        goal_header_layout = QHBoxLayout()
-        self.goal_label = QLabel(f"Savings Goal Progress (Goal: ${self.savings_goal:,.2f})")
-        self.goal_label.setStyleSheet("font-weight: bold; color: #bbb; font-size: 12px;")
+        self.status_bar = QStatusBar()
+        self.status_bar.showMessage("Ready")
+        root_layout.addWidget(self.status_bar)
 
-        set_goal_btn = QPushButton("Set Goal")
-        set_goal_btn.setFixedWidth(90)
-        set_goal_btn.setStyleSheet(
-            f"background: #222; color: {BRAND_YELLOW}; border: 1px solid {BRAND_YELLOW}; "
-            "font-weight: normal; padding: 4px;"
-        )
-        set_goal_btn.clicked.connect(self.set_savings_goal)
-
-        goal_header_layout.addWidget(self.goal_label)
-        goal_header_layout.addStretch()
-        goal_header_layout.addWidget(set_goal_btn)
-
-        goal_container.addLayout(goal_header_layout)
-
-        self.goal_bar = QProgressBar()
-        goal_container.addWidget(self.goal_bar)
-        content_layout.addLayout(goal_container)
-
-        content_layout.addWidget(self.create_entry_form())
-
-        data_layout = QHBoxLayout()
-        data_layout.setSpacing(20)
-
-        self.table = QTableWidget()
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        data_layout.addWidget(self.table, stretch=12)
-
-        self.canvas = FigureCanvas(Figure(figsize=(6, 5.5)))
-        data_layout.addWidget(self.canvas, stretch=10)
-
-        content_layout.addLayout(data_layout)
-        main_layout.addWidget(content_widget, stretch=1)
+        self._switch_page(0)
 
     def create_sidebar(self) -> QFrame:
-        """Create the navigation and action sidebar."""
+        """Create navigation and action sidebar."""
         sidebar = QFrame()
-        sidebar.setFixedWidth(240)
+        sidebar.setFixedWidth(236)
         sidebar.setStyleSheet(
-            """
-            QFrame { background: #161616; border-right: 1px solid #222; }
-            QPushButton { background: transparent; text-align: left; padding: 10px 12px; color: #bbb; font-weight: normal; border-radius: 4px; }
-            QPushButton:hover { background: #202020; color: white; }
-            QLabel { color: #666; font-size: 10px; font-weight: bold; letter-spacing: 1.2px; padding-left: 5px; margin-top: 15px; }
+            f"""
+            QFrame {{ background: #161616; border-right: 1px solid #222222; }}
+            QPushButton {{
+                background: transparent;
+                text-align: left;
+                padding: 9px 12px;
+                color: #bbbbbb;
+                font-weight: normal;
+                border-radius: 6px;
+            }}
+            QPushButton:hover {{ background: #202020; color: #ffffff; }}
+            QPushButton:checked {{
+                background: #242114;
+                color: {BRAND_YELLOW};
+                font-weight: bold;
+                border-left: 3px solid {BRAND_YELLOW};
+            }}
+            QLabel {{
+                color: #666666;
+                font-size: 10px;
+                font-weight: bold;
+                letter-spacing: 1.2px;
+                padding-left: 6px;
+                margin-top: 14px;
+                border: none;
+            }}
             """
         )
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(15, 20, 15, 20)
+        layout.setContentsMargins(14, 18, 14, 14)
         layout.setSpacing(4)
 
         header_layout = QHBoxLayout()
         logo = QLabel()
+        logo.setStyleSheet("border: none; margin: 0; padding: 0;")
         if os.path.exists(LOGO_PATH):
             logo.setPixmap(
                 QPixmap(LOGO_PATH).scaled(
@@ -325,88 +544,227 @@ class FinanceApp(QWidget):
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
-
         title = QLabel(f"Finance <span style='color:{BRAND_YELLOW}'>Pro</span>")
         title.setTextFormat(Qt.TextFormat.RichText)
         title.setStyleSheet("font-size: 16px; font-weight: bold; border: none; margin-top: 0px;")
-
         header_layout.addWidget(logo)
         header_layout.addWidget(title)
         header_layout.addStretch()
         layout.addLayout(header_layout)
-        layout.addSpacing(15)
+        layout.addSpacing(8)
+
+        layout.addWidget(QLabel("WORKSPACE"))
+        self.nav_buttons: list[QPushButton] = []
+        nav_specs = [
+            (" Overview", "fa5s.tachometer-alt", 0),
+            (" Transactions", "fa5s.list-alt", 1),
+            (" Budgets", "fa5s.sliders-h", 2),
+            (" AI Hub", "fa5s.robot", 3),
+        ]
+        for label, icon_name, idx in nav_specs:
+            btn = QPushButton(label)
+            btn.setIcon(qta.icon(icon_name, color="#aaaaaa"))
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked, i=idx: self._switch_page(i))
+            layout.addWidget(btn)
+            self.nav_buttons.append(btn)
 
         layout.addWidget(QLabel("DATA MANAGEMENT"))
-
-        load_btn = QPushButton(" Load CSV")
-        load_btn.setIcon(qta.icon("fa5s.folder-open", color="#aaa"))
-        load_btn.clicked.connect(self.load_csv)
-        layout.addWidget(load_btn)
-
-        save_btn = QPushButton(" Save CSV")
-        save_btn.setIcon(qta.icon("fa5s.save", color="#aaa"))
-        save_btn.clicked.connect(self.save_csv)
-        layout.addWidget(save_btn)
-
-        export_btn = QPushButton(" Export Chart")
-        export_btn.setIcon(qta.icon("fa5s.chart-pie", color="#aaa"))
-        export_btn.clicked.connect(self.export_chart)
-        layout.addWidget(export_btn)
+        for label, icon_name, handler in (
+            (" Import CSV", "fa5s.folder-open", self.load_csv),
+            (" Export CSV", "fa5s.save", self.save_csv),
+            (" Export Chart", "fa5s.chart-pie", self.export_chart),
+            (" Clear Data", "fa5s.trash-alt", self.clear_all_data),
+        ):
+            btn = QPushButton(label)
+            btn.setIcon(qta.icon(icon_name, color="#aaaaaa"))
+            btn.clicked.connect(handler)
+            layout.addWidget(btn)
 
         layout.addWidget(QLabel("CONFIGURATION"))
-
-        manage_cat_btn = QPushButton(" Manage Categories")
-        manage_cat_btn.setIcon(qta.icon("fa5s.tags", color="#aaa"))
-        manage_cat_btn.clicked.connect(self.manage_categories)
-        layout.addWidget(manage_cat_btn)
-
-        manage_acc_btn = QPushButton(" Manage Accounts")
-        manage_acc_btn.setIcon(qta.icon("fa5s.wallet", color="#aaa"))
-        manage_acc_btn.clicked.connect(self.manage_accounts)
-        layout.addWidget(manage_acc_btn)
-
-        layout.addWidget(QLabel("AI ASSISTANT HUB"))
-
-        self.ai_insights_btn = QPushButton(" Financial Insights")
-        self.ai_insights_btn.setIcon(qta.icon("fa5s.lightbulb", color="#aaa"))
-        self.ai_insights_btn.clicked.connect(self.run_ai_insights)
-        layout.addWidget(self.ai_insights_btn)
-
-        self.ai_budget_btn = QPushButton(" Budget Advisor")
-        self.ai_budget_btn.setIcon(qta.icon("fa5s.chart-line", color="#aaa"))
-        self.ai_budget_btn.clicked.connect(self.run_ai_budget_advisor)
-        layout.addWidget(self.ai_budget_btn)
-
-        self.ai_fraud_btn = QPushButton(" Fraud Check")
-        self.ai_fraud_btn.setIcon(qta.icon("fa5s.shield-alt", color="#aaa"))
-        self.ai_fraud_btn.clicked.connect(self.run_ai_fraud_check)
-        layout.addWidget(self.ai_fraud_btn)
-
-        self.ai_chat_btn = QPushButton(" AI Chat")
-        self.ai_chat_btn.setIcon(qta.icon("fa5s.robot", color="#aaa"))
-        self.ai_chat_btn.clicked.connect(self.run_ai_chat)
-        layout.addWidget(self.ai_chat_btn)
+        for label, icon_name, handler in (
+            (" Categories", "fa5s.tags", self.manage_categories),
+            (" Accounts", "fa5s.wallet", self.manage_accounts),
+            (" Settings", "fa5s.cog", self.open_settings),
+        ):
+            btn = QPushButton(label)
+            btn.setIcon(qta.icon(icon_name, color="#aaaaaa"))
+            btn.clicked.connect(handler)
+            layout.addWidget(btn)
 
         layout.addStretch()
+
+        self.sidebar_ai_badge = QLabel("AI: Offline")
+        self.sidebar_ai_badge.setStyleSheet(
+            "background: #1d1d1d; color: #999999; border: 1px solid #2a2a2a; "
+            "border-radius: 5px; padding: 6px 8px; font-size: 11px; "
+            "font-weight: normal; letter-spacing: 0px; margin-top: 0px;"
+        )
+        self.sidebar_ai_badge.setWordWrap(True)
+        layout.addWidget(self.sidebar_ai_badge)
+
+        version_lbl = QLabel(f"v{APP_VERSION}")
+        version_lbl.setStyleSheet(
+            "color: #555555; font-size: 11px; font-weight: normal; "
+            "letter-spacing: 0px; margin-top: 4px;"
+        )
+        layout.addWidget(version_lbl)
         return sidebar
 
-    def create_dashboard(self) -> QHBoxLayout:
-        """Create the summary cards shown above the transaction table."""
-        layout = QHBoxLayout()
-        layout.setSpacing(15)
+    def _switch_page(self, index: int) -> None:
+        self.pages.setCurrentIndex(index)
+        for i, btn in enumerate(self.nav_buttons):
+            btn.setChecked(i == index)
 
+    # ---------------- Page 0: Overview ----------------
+
+    def _create_overview_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 16, 24, 14)
+        layout.setSpacing(10)
+
+        # Top header with period filter
+        header_row = QHBoxLayout()
+        heading = QLabel("Financial Overview")
+        heading.setStyleSheet("font-size: 20px; font-weight: bold; color: white;")
+        header_row.addWidget(heading)
+        header_row.addStretch()
+
+        header_row.addWidget(QLabel("Period:"))
+        self.overview_period_combo = QComboBox()
+        self.overview_period_combo.addItem("All Time")
+        self.overview_period_combo.currentTextChanged.connect(self._refresh_overview_metrics)
+        header_row.addWidget(self.overview_period_combo)
+        layout.addLayout(header_row)
+
+        # Summary KPI cards
+        cards_layout = QHBoxLayout()
+        cards_layout.setSpacing(14)
         self.income_card, self.income_value = self.create_card("Total Income", "#00c8ff")
         self.expense_card, self.expense_value = self.create_card("Total Expenses", "#ff4d6d")
         self.savings_card, self.savings_value = self.create_card("Net Savings", "#7cff6b")
         self.rate_card, self.rate_value = self.create_card(
             "Savings Rate", BRAND_YELLOW, text_color=BRAND_YELLOW
         )
+        for card in (self.income_card, self.expense_card, self.savings_card, self.rate_card):
+            cards_layout.addWidget(card)
+        layout.addLayout(cards_layout)
 
-        layout.addWidget(self.income_card)
-        layout.addWidget(self.expense_card)
-        layout.addWidget(self.savings_card)
-        layout.addWidget(self.rate_card)
-        return layout
+        # Savings goal bar
+        goal_frame = QFrame()
+        goal_frame.setStyleSheet(
+            "QFrame { background: #161616; border: 1px solid #222; border-radius: 8px; }"
+            "QLabel { border: none; }"
+        )
+        goal_layout = QVBoxLayout(goal_frame)
+        goal_layout.setContentsMargins(14, 8, 14, 8)
+        goal_layout.setSpacing(4)
+
+        goal_header = QHBoxLayout()
+        self.goal_label = QLabel()
+        self.goal_label.setStyleSheet("font-weight: bold; color: #cccccc; font-size: 12px;")
+        set_goal_btn = QPushButton("Set Goal")
+        set_goal_btn.setProperty("secondary", "true")
+        set_goal_btn.setMinimumWidth(100)
+        set_goal_btn.clicked.connect(self.set_savings_goal)
+        goal_header.addWidget(self.goal_label)
+        goal_header.addStretch()
+        goal_header.addWidget(set_goal_btn)
+        goal_layout.addLayout(goal_header)
+
+        self.goal_bar = QProgressBar()
+        goal_layout.addWidget(self.goal_bar)
+        layout.addWidget(goal_frame)
+
+        # Quick add bar
+        layout.addWidget(self._create_quick_entry_form())
+
+        self.overview_empty_banner = QLabel(
+            "No transactions yet. Add your first one above, or import a CSV from the sidebar."
+        )
+        self.overview_empty_banner.setWordWrap(True)
+        self.overview_empty_banner.setStyleSheet(
+            "background: #1a1a1a; border: 1px solid #2c2c2c; "
+            f"border-left: 3px solid {BRAND_YELLOW}; border-radius: 6px; "
+            "padding: 9px 12px; color: #cccccc; font-size: 12px;"
+        )
+        layout.addWidget(self.overview_empty_banner)
+
+        # Split: Charts on left, Account Balances + Recent Transactions on right
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        self.canvas = FigureCanvas(Figure(figsize=(6.5, 5.2)))
+        splitter.addWidget(self.canvas)
+
+        right_panel = QWidget()
+        right_panel.setMinimumWidth(380)
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(10, 0, 0, 0)
+        right_layout.setSpacing(8)
+
+        acc_title = QLabel("Account Summary")
+        acc_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #cccccc;")
+        right_layout.addWidget(acc_title)
+
+        self.accounts_table = QTableWidget()
+        self.accounts_table.setColumnCount(4)
+        self.accounts_table.setHorizontalHeaderLabels(["Account", "Income", "Expense", "Net"])
+        accounts_header = self.accounts_table.horizontalHeader()
+        accounts_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in range(1, 4):
+            accounts_header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        self.accounts_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.accounts_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.accounts_table.verticalHeader().setVisible(False)
+        self.accounts_table.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.accounts_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.accounts_table.setMinimumHeight(120)
+        self.accounts_table.setMaximumHeight(140)
+        right_layout.addWidget(self.accounts_table)
+
+        recent_header = QHBoxLayout()
+        recent_title = QLabel("Recent Transactions")
+        recent_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #cccccc;")
+        view_all_btn = QPushButton("View All →")
+        view_all_btn.setProperty("secondary", "true")
+        view_all_btn.setFixedHeight(26)
+        view_all_btn.clicked.connect(lambda: self._switch_page(1))
+        recent_header.addWidget(recent_title)
+        recent_header.addStretch()
+        recent_header.addWidget(view_all_btn)
+        right_layout.addLayout(recent_header)
+
+        self.recent_table = QTableWidget()
+        self.recent_table.setColumnCount(4)
+        self.recent_table.setHorizontalHeaderLabels(["Date", "Category", "Amount", "Details"])
+        self.recent_table.setStyleSheet(
+            "QTableWidget { font-size: 11px; } QHeaderView::section { font-size: 11px; }"
+        )
+        recent_header = self.recent_table.horizontalHeader()
+        recent_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.recent_table.setColumnWidth(0, 75)
+        self.recent_table.setColumnWidth(1, 105)
+        self.recent_table.setColumnWidth(2, 90)
+        self.recent_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.recent_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.recent_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.recent_table.verticalHeader().setVisible(False)
+        self.recent_table.verticalHeader().setDefaultSectionSize(26)
+        self.recent_table.setMinimumHeight(90)
+        right_layout.addWidget(self.recent_table, stretch=1)
+
+        splitter.addWidget(right_panel)
+        splitter.setSizes([640, 420])
+        layout.addWidget(splitter, stretch=1)
+        return page
 
     def create_card(
         self, title: str, accent_color: str, text_color: str = "white"
@@ -417,9 +775,9 @@ class FinanceApp(QWidget):
             f"""
             QFrame {{
                 background: #181818;
-                padding: 14px;
+                padding: 10px;
                 border-radius: 8px;
-                border: 1px solid #222;
+                border: 1px solid #242424;
                 border-left: 4px solid {accent_color};
             }}
             QFrame:hover {{ background: #1d1d1d; }}
@@ -430,58 +788,65 @@ class FinanceApp(QWidget):
 
         label_title = QLabel(title)
         label_title.setStyleSheet(
-            "font-size: 11px; color: #888; font-weight: bold; "
+            "font-size: 11px; color: #888888; font-weight: bold; "
             "text-transform: uppercase; border: none;"
         )
-
         label_value = QLabel("$0.00")
         label_value.setStyleSheet(
-            f"font-size: 22px; font-weight: bold; color: {text_color}; border: none;"
+            f"font-size: 17px; font-weight: bold; color: {text_color}; border: none;"
         )
-
         layout.addWidget(label_title)
         layout.addWidget(label_value)
         return frame, label_value
 
-    def create_entry_form(self) -> QFrame:
-        """Create the manual transaction entry form."""
+    def _create_quick_entry_form(self) -> QFrame:
+        """Create the inline quick-add transaction bar."""
         frame = QFrame()
         frame.setStyleSheet(
-            "QFrame { background: #161616; border: 1px solid #222; border-radius: 8px; } "
-            "QLabel { color: #aaa; border: none; }"
+            "QFrame { background: #161616; border: 1px solid #242424; border-radius: 8px; } "
+            "QLabel { color: #aaaaaa; border: none; font-size: 12px; }"
         )
         layout = QGridLayout(frame)
-        layout.setContentsMargins(15, 15, 15, 15)
-        layout.setSpacing(10)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(6)
 
         self.date_input = QDateEdit()
+        self.date_input.setCalendarPopup(True)
+        self.date_input.setDisplayFormat("yyyy-MM-dd")
         self.date_input.setDate(QDate.currentDate())
+
         self.type_input = QComboBox()
         self.type_input.addItems(list(TRANSACTION_TYPES))
+
         self.category_input = QComboBox()
         self.category_input.addItems(self.categories)
+
         self.account_input = QComboBox()
         self.account_input.addItems(self.accounts)
+
         self.amount_input = QLineEdit()
         self.amount_input.setPlaceholderText("0.00")
-        self.desc_input = QLineEdit()
-        self.desc_input.setPlaceholderText("What was this for?")
+        self.amount_input.returnPressed.connect(self.add_transaction)
 
-        layout.addWidget(QLabel("Date:"), 0, 0)
+        self.desc_input = QLineEdit()
+        self.desc_input.setPlaceholderText("Notes (optional)")
+        self.desc_input.returnPressed.connect(self.add_transaction)
+
+        layout.addWidget(QLabel("Date"), 0, 0)
         layout.addWidget(self.date_input, 0, 1)
-        layout.addWidget(QLabel("Type:"), 0, 2)
+        layout.addWidget(QLabel("Type"), 0, 2)
         layout.addWidget(self.type_input, 0, 3)
-        layout.addWidget(QLabel("Category:"), 0, 4)
+        layout.addWidget(QLabel("Category"), 0, 4)
         layout.addWidget(self.category_input, 0, 5)
 
-        layout.addWidget(QLabel("Account:"), 1, 0)
+        layout.addWidget(QLabel("Account"), 1, 0)
         layout.addWidget(self.account_input, 1, 1)
-        layout.addWidget(QLabel("Amount:"), 1, 2)
+        layout.addWidget(QLabel("Amount"), 1, 2)
         layout.addWidget(self.amount_input, 1, 3)
-        layout.addWidget(QLabel("Description:"), 1, 4)
+        layout.addWidget(QLabel("Description"), 1, 4)
         layout.addWidget(self.desc_input, 1, 5)
 
-        btn_layout = QHBoxLayout()
+        btn_row = QHBoxLayout()
         self.ai_category_btn = QPushButton(" Auto-Categorize")
         self.ai_category_btn.setIcon(qta.icon("fa5s.magic", color="#000"))
         self.ai_category_btn.setStyleSheet(
@@ -493,80 +858,417 @@ class FinanceApp(QWidget):
         add_btn.setIcon(qta.icon("fa5s.plus-circle", color="#000"))
         add_btn.clicked.connect(self.add_transaction)
 
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.ai_category_btn)
-        btn_layout.addWidget(add_btn)
-
-        layout.addLayout(btn_layout, 2, 0, 1, 6)
+        btn_row.addStretch()
+        btn_row.addWidget(self.ai_category_btn)
+        btn_row.addWidget(add_btn)
+        layout.addLayout(btn_row, 2, 0, 1, 6)
         return frame
 
-    # ------------------------------------------------------------------
-    # Data handling
-    # ------------------------------------------------------------------
+    # ---------------- Page 1: Transactions ----------------
 
-    def _normalize_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Validate and normalize imported transaction data."""
-        required = {"Date", "Type", "Amount"}
-        missing = required.difference(df.columns)
-        if missing:
-            raise ValueError(
-                f"CSV must include: {', '.join(sorted(missing))}."
-            )
+    def _create_transactions_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(12)
 
-        data = df.copy()
-        data["Amount"] = pd.to_numeric(data["Amount"], errors="coerce")
-        data["Date"] = pd.to_datetime(data["Date"], errors="coerce")
-        data["Type"] = data["Type"].astype(str).str.strip().str.title()
-        data = data[data["Type"].isin(TRANSACTION_TYPES)]
-        data = data.dropna(subset=["Date", "Amount"])
-        data["Amount"] = data["Amount"].astype(float)
+        top_row = QHBoxLayout()
+        title = QLabel("Transactions")
+        title.setStyleSheet("font-size: 20px; font-weight: bold; color: white;")
+        top_row.addWidget(title)
+        top_row.addStretch()
 
-        if "Category" not in data.columns:
-            data["Category"] = DEFAULT_CATEGORY
-        else:
-            data["Category"] = (
-                data["Category"].fillna(DEFAULT_CATEGORY).astype(str).str.strip()
-            )
-        data.loc[data["Category"] == "", "Category"] = DEFAULT_CATEGORY
+        add_btn = QPushButton(" Add")
+        add_btn.setIcon(qta.icon("fa5s.plus", color="#000"))
+        add_btn.clicked.connect(self.open_add_transaction_dialog)
 
-        default_account = self.accounts[0] if self.accounts else "Default"
-        if "Account" not in data.columns:
-            data["Account"] = default_account
-        else:
-            data["Account"] = data["Account"].fillna(default_account).astype(str).str.strip()
-        data.loc[data["Account"] == "", "Account"] = default_account
+        edit_btn = QPushButton(" Edit")
+        edit_btn.setProperty("secondary", "true")
+        edit_btn.setIcon(qta.icon("fa5s.edit", color="#ddd"))
+        edit_btn.clicked.connect(self.edit_selected_transaction)
 
-        if "Description" not in data.columns:
-            data["Description"] = ""
-        else:
-            data["Description"] = data["Description"].fillna("").astype(str).str.strip()
+        delete_btn = QPushButton(" Delete")
+        delete_btn.setProperty("danger", "true")
+        delete_btn.setIcon(qta.icon("fa5s.trash", color="#ff8fa3"))
+        delete_btn.clicked.connect(self.delete_selected_transactions)
 
-        return data.loc[:, COLUMNS].reset_index(drop=True)
+        self.undo_btn = QPushButton(" Undo")
+        self.undo_btn.setProperty("secondary", "true")
+        self.undo_btn.setIcon(qta.icon("fa5s.undo", color="#ddd"))
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_last_change)
 
-    def _ensure_dtypes(self) -> None:
-        """Ensure Date and Amount columns use numeric/date dtypes."""
-        if self.df.empty:
-            return
-        if "Date" in self.df.columns and not pd.api.types.is_datetime64_any_dtype(
-            self.df["Date"]
+        for btn in (add_btn, edit_btn, delete_btn, self.undo_btn):
+            top_row.addWidget(btn)
+        layout.addLayout(top_row)
+
+        # Filter bar
+        filter_frame = QFrame()
+        filter_frame.setStyleSheet(
+            "QFrame { background: #161616; border: 1px solid #242424; border-radius: 8px; } "
+            "QLabel { color: #999; border: none; font-size: 12px; }"
+        )
+        filter_layout = QGridLayout(filter_frame)
+        filter_layout.setContentsMargins(12, 10, 12, 10)
+        filter_layout.setHorizontalSpacing(8)
+        filter_layout.setVerticalSpacing(8)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search description, category, account...")
+        self.search_input.setMinimumWidth(200)
+        self.search_input.textChanged.connect(self.update_table)
+
+        self.filter_type_combo = QComboBox()
+        self.filter_type_combo.addItems(["All", *TRANSACTION_TYPES])
+        self.filter_type_combo.currentTextChanged.connect(self.update_table)
+
+        self.filter_cat_combo = QComboBox()
+        self.filter_cat_combo.addItem("All")
+        self.filter_cat_combo.currentTextChanged.connect(self.update_table)
+
+        self.filter_acc_combo = QComboBox()
+        self.filter_acc_combo.addItem("All")
+        self.filter_acc_combo.currentTextChanged.connect(self.update_table)
+
+        self.date_filter_chk = QCheckBox("Date range:")
+        self.date_filter_chk.toggled.connect(self._toggle_date_filters)
+
+        self.filter_from_date = QDateEdit()
+        self.filter_from_date.setCalendarPopup(True)
+        self.filter_from_date.setDisplayFormat("yyyy-MM-dd")
+        self.filter_from_date.setDate(QDate.currentDate().addMonths(-1))
+        self.filter_from_date.setEnabled(False)
+        self.filter_from_date.dateChanged.connect(self.update_table)
+
+        self.filter_to_date = QDateEdit()
+        self.filter_to_date.setCalendarPopup(True)
+        self.filter_to_date.setDisplayFormat("yyyy-MM-dd")
+        self.filter_to_date.setDate(QDate.currentDate())
+        self.filter_to_date.setEnabled(False)
+        self.filter_to_date.dateChanged.connect(self.update_table)
+
+        self.filter_to_label = QLabel("to")
+        self.filter_to_label.setVisible(False)
+        self.filter_from_date.setVisible(False)
+        self.filter_to_date.setVisible(False)
+
+        reset_btn = QPushButton("Reset")
+        reset_btn.setProperty("secondary", "true")
+        reset_btn.clicked.connect(self.reset_filters)
+
+        filter_layout.addWidget(self.search_input, 0, 0, 1, 4)
+        filter_layout.addWidget(reset_btn, 0, 4, 1, 2, Qt.AlignmentFlag.AlignRight)
+        filter_layout.addWidget(QLabel("Type:"), 1, 0)
+        filter_layout.addWidget(self.filter_type_combo, 1, 1)
+        filter_layout.addWidget(QLabel("Category:"), 1, 2)
+        filter_layout.addWidget(self.filter_cat_combo, 1, 3)
+        filter_layout.addWidget(QLabel("Account:"), 1, 4)
+        filter_layout.addWidget(self.filter_acc_combo, 1, 5)
+        filter_layout.addWidget(self.date_filter_chk, 2, 0)
+        filter_layout.addWidget(self.filter_from_date, 2, 1)
+        filter_layout.addWidget(self.filter_to_label, 2, 2)
+        filter_layout.addWidget(self.filter_to_date, 2, 3)
+        filter_layout.setColumnStretch(1, 1)
+        filter_layout.setColumnStretch(3, 1)
+        filter_layout.setColumnStretch(5, 1)
+        layout.addWidget(filter_frame)
+
+        self.filtered_summary_label = QLabel()
+        self.filtered_summary_label.setWordWrap(True)
+        self.filtered_summary_label.setStyleSheet("color: #aaaaaa; font-size: 12px;")
+        layout.addWidget(self.filtered_summary_label)
+
+        self.tx_stack = QStackedWidget()
+
+        self.table = QTableWidget()
+        self.table.setColumnCount(len(COLUMNS))
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        table_header = self.table.horizontalHeader()
+        for column, width in ((0, 110), (1, 85), (2, 150), (3, 95), (4, 110)):
+            table_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(column, width)
+        table_header.setSectionResizeMode(
+            len(COLUMNS) - 1, QHeaderView.ResizeMode.Stretch
+        )
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSortingEnabled(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.cellDoubleClicked.connect(lambda _r, _c: self.edit_selected_transaction())
+        self.tx_stack.addWidget(self.table)
+
+        self.tx_empty = QWidget()
+        empty_layout = QVBoxLayout(self.tx_empty)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.setSpacing(10)
+        empty_icon = QLabel()
+        empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_icon.setPixmap(qta.icon("fa5s.list", color=BRAND_YELLOW).pixmap(42, 42))
+        empty_layout.addWidget(empty_icon)
+        self.tx_empty_title = QLabel("No transactions yet")
+        self.tx_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tx_empty_title.setStyleSheet(
+            "font-size: 16px; font-weight: bold; color: #ffffff;"
+        )
+        empty_layout.addWidget(self.tx_empty_title)
+        self.tx_empty_hint = QLabel(
+            "Add your first transaction or import a CSV to get started."
+        )
+        self.tx_empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.tx_empty_hint.setWordWrap(True)
+        self.tx_empty_hint.setStyleSheet("color: #999999; font-size: 12px;")
+        empty_layout.addWidget(self.tx_empty_hint)
+        self.tx_stack.addWidget(self.tx_empty)
+
+        layout.addWidget(self.tx_stack, stretch=1)
+
+        del_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table)
+        del_shortcut.activated.connect(self.delete_selected_transactions)
+        return page
+
+    def _toggle_date_filters(self, enabled: bool) -> None:
+        self.filter_from_date.setEnabled(enabled)
+        self.filter_to_date.setEnabled(enabled)
+        self.filter_from_date.setVisible(enabled)
+        self.filter_to_date.setVisible(enabled)
+        self.filter_to_label.setVisible(enabled)
+        self.update_table()
+
+    def reset_filters(self) -> None:
+        """Reset all transaction table filters."""
+        self.search_input.blockSignals(True)
+        self.filter_type_combo.blockSignals(True)
+        self.filter_cat_combo.blockSignals(True)
+        self.filter_acc_combo.blockSignals(True)
+        self.date_filter_chk.blockSignals(True)
+        try:
+            self.search_input.clear()
+            self.filter_type_combo.setCurrentIndex(0)
+            self.filter_cat_combo.setCurrentIndex(0)
+            self.filter_acc_combo.setCurrentIndex(0)
+            self.date_filter_chk.setChecked(False)
+            self.filter_from_date.setEnabled(False)
+            self.filter_to_date.setEnabled(False)
+            self.filter_from_date.setVisible(False)
+            self.filter_to_date.setVisible(False)
+            self.filter_to_label.setVisible(False)
+        finally:
+            self.search_input.blockSignals(False)
+            self.filter_type_combo.blockSignals(False)
+            self.filter_cat_combo.blockSignals(False)
+            self.filter_acc_combo.blockSignals(False)
+            self.date_filter_chk.blockSignals(False)
+        self.update_table()
+
+    # ---------------- Page 2: Budgets ----------------
+
+    def _create_budgets_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(14)
+
+        top_row = QHBoxLayout()
+        title = QLabel("Category Budgets")
+        title.setStyleSheet("font-size: 20px; font-weight: bold; color: white;")
+        top_row.addWidget(title)
+        top_row.addStretch()
+
+        top_row.addWidget(QLabel("Month:"))
+        self.budget_month_combo = QComboBox()
+        self.budget_month_combo.addItem("All Time")
+        self.budget_month_combo.currentTextChanged.connect(self.update_budgets_view)
+        top_row.addWidget(self.budget_month_combo)
+
+        set_budget_btn = QPushButton(" Set Budget Limit")
+        set_budget_btn.setIcon(qta.icon("fa5s.edit", color="#000"))
+        set_budget_btn.clicked.connect(self.edit_selected_budget)
+        top_row.addWidget(set_budget_btn)
+        layout.addLayout(top_row)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        self.budget_table = QTableWidget()
+        self.budget_table.setColumnCount(6)
+        self.budget_table.setHorizontalHeaderLabels(
+            ["Category", "Spent", "Limit", "Remaining", "Used %", "Status"]
+        )
+        budget_header = self.budget_table.horizontalHeader()
+        budget_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column, width in ((1, 75), (2, 75), (3, 110), (4, 80), (5, 85)):
+            budget_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            self.budget_table.setColumnWidth(column, width)
+        self.budget_table.setStyleSheet(
+            "QTableWidget { font-size: 11px; } QHeaderView::section { font-size: 11px; }"
+        )
+        self.budget_table.setMinimumWidth(540)
+        self.budget_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.budget_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.budget_table.verticalHeader().setVisible(False)
+        self.budget_table.cellDoubleClicked.connect(lambda _r, _c: self.edit_selected_budget())
+        splitter.addWidget(self.budget_table)
+
+        self.budget_canvas = FigureCanvas(Figure(figsize=(5.5, 4.5)))
+        splitter.addWidget(self.budget_canvas)
+        splitter.setSizes([620, 420])
+        layout.addWidget(splitter, stretch=1)
+        return page
+
+    # ---------------- Page 3: AI Hub ----------------
+
+    def _create_ai_hub_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(14)
+
+        top_row = QHBoxLayout()
+        title = QLabel("AI Assistant Hub")
+        title.setStyleSheet("font-size: 20px; font-weight: bold; color: white;")
+        top_row.addWidget(title)
+        top_row.addStretch()
+
+        self.ai_status_label = QLabel()
+        self.ai_status_label.setStyleSheet(
+            "background: #1a1a1a; border: 1px solid #2e2e2e; border-radius: 5px; "
+            "padding: 5px 10px; font-size: 12px; color: #cccccc;"
+        )
+        top_row.addWidget(self.ai_status_label)
+
+        config_ai_btn = QPushButton(" Configure AI")
+        config_ai_btn.setProperty("secondary", "true")
+        config_ai_btn.setIcon(qta.icon("fa5s.key", color="#ddd"))
+        config_ai_btn.clicked.connect(self.open_settings)
+        top_row.addWidget(config_ai_btn)
+        layout.addLayout(top_row)
+
+        self.ai_loading_bar = QProgressBar()
+        self.ai_loading_bar.setRange(0, 0)
+        self.ai_loading_bar.setVisible(False)
+        layout.addWidget(self.ai_loading_bar)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # Left: One-click reports
+        left_widget = QWidget()
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0, 0, 8, 0)
+        left_layout.setSpacing(10)
+
+        self.ai_insights_btn = QPushButton(" Financial Insights")
+        self.ai_insights_btn.setIcon(qta.icon("fa5s.lightbulb", color=BRAND_YELLOW))
+        self.ai_insights_btn.setProperty("report", "true")
+        self.ai_insights_btn.setToolTip("Summarize income, spending, and savings trends.")
+        self.ai_insights_btn.clicked.connect(self.run_ai_insights)
+
+        self.ai_budget_btn = QPushButton(" Budget Advisor")
+        self.ai_budget_btn.setIcon(qta.icon("fa5s.chart-line", color=BRAND_YELLOW))
+        self.ai_budget_btn.setProperty("report", "true")
+        self.ai_budget_btn.setToolTip("Review budget usage and get category suggestions.")
+        self.ai_budget_btn.clicked.connect(self.run_ai_budget_advisor)
+
+        self.ai_fraud_btn = QPushButton(" Fraud and Anomaly Check")
+        self.ai_fraud_btn.setIcon(qta.icon("fa5s.shield-alt", color=BRAND_YELLOW))
+        self.ai_fraud_btn.setProperty("report", "true")
+        self.ai_fraud_btn.setToolTip("Find unusual charges and possible duplicate transactions.")
+        self.ai_fraud_btn.clicked.connect(self.run_ai_fraud_check)
+
+        for btn in (self.ai_insights_btn, self.ai_budget_btn, self.ai_fraud_btn):
+            left_layout.addWidget(btn)
+
+        self.ai_report_stack = QStackedWidget()
+        report_empty = QWidget()
+        report_empty_layout = QVBoxLayout(report_empty)
+        report_empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        report_empty_layout.setSpacing(10)
+        report_icon = QLabel()
+        report_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        report_icon.setPixmap(
+            qta.icon("fa5s.chart-pie", color=BRAND_YELLOW).pixmap(42, 42)
+        )
+        report_empty_layout.addWidget(report_icon)
+        report_title = QLabel("Ready when you are")
+        report_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        report_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #ffffff;")
+        report_empty_layout.addWidget(report_title)
+        report_hint = QLabel(
+            "Choose a report above to see insights, budget advice, or anomaly checks."
+        )
+        report_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        report_hint.setWordWrap(True)
+        report_hint.setStyleSheet("color: #999999; font-size: 12px;")
+        report_empty_layout.addWidget(report_hint)
+        self.ai_report_stack.addWidget(report_empty)
+
+        self.ai_report_view = QTextEdit()
+        self.ai_report_view.setReadOnly(True)
+        self.ai_report_stack.addWidget(self.ai_report_view)
+        left_layout.addWidget(self.ai_report_stack, stretch=1)
+        splitter.addWidget(left_widget)
+
+        # Right: Conversational assistant
+        right_widget = QWidget()
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(8, 0, 0, 0)
+        right_layout.setSpacing(8)
+
+        chat_header = QHBoxLayout()
+        chat_lbl = QLabel("Assistant Chat")
+        chat_lbl.setStyleSheet("font-size: 14px; font-weight: bold; color: white;")
+        clear_chat_btn = QPushButton("Clear Chat")
+        clear_chat_btn.setProperty("secondary", "true")
+        clear_chat_btn.clicked.connect(self._clear_chat)
+        chat_header.addWidget(chat_lbl)
+        chat_header.addStretch()
+        chat_header.addWidget(clear_chat_btn)
+        right_layout.addLayout(chat_header)
+
+        self.chat_log = QTextEdit()
+        self.chat_log.setReadOnly(True)
+        self.chat_log.setPlaceholderText("Ask about your spending...")
+        right_layout.addWidget(self.chat_log, stretch=1)
+
+        chips_row = QHBoxLayout()
+        for chip_label, prompt_text in (
+            ("Top expenses", "What are my top expenses?"),
+            ("Monthly trend", "Show monthly trend"),
+            ("Savings rate", "How is my savings rate?"),
         ):
-            self.df["Date"] = pd.to_datetime(self.df["Date"], errors="coerce")
-        if "Amount" in self.df.columns and not pd.api.types.is_numeric_dtype(
-            self.df["Amount"]
-        ):
-            self.df["Amount"] = pd.to_numeric(self.df["Amount"], errors="coerce")
+            chip = QPushButton(chip_label)
+            chip.setProperty("secondary", "true")
+            chip.setStyleSheet("font-size: 11px; padding: 4px 8px;")
+            chip.setToolTip(prompt_text)
+            chip.clicked.connect(lambda _c, q=prompt_text: self._send_chat_question(q))
+            chips_row.addWidget(chip)
+        chips_row.addStretch()
+        right_layout.addLayout(chips_row)
+
+        input_row = QHBoxLayout()
+        self.chat_input = QLineEdit()
+        self.chat_input.setPlaceholderText("Ask a question...")
+        self.chat_input.returnPressed.connect(self.run_ai_chat)
+        self.ai_chat_btn = QPushButton(" Send")
+        self.ai_chat_btn.setIcon(qta.icon("fa5s.paper-plane", color="#000"))
+        self.ai_chat_btn.clicked.connect(self.run_ai_chat)
+        input_row.addWidget(self.chat_input, stretch=1)
+        input_row.addWidget(self.ai_chat_btn)
+        right_layout.addLayout(input_row)
+
+        splitter.addWidget(right_widget)
+        splitter.setSizes([520, 520])
+        layout.addWidget(splitter, stretch=1)
+        return page
+
+    # ------------------------------------------------------------------
+    # Data actions
+    # ------------------------------------------------------------------
 
     def _compute_totals(self) -> tuple[float, float, float, float]:
-        """Return income, expenses, savings, and savings rate."""
-        income = float(self.df.loc[self.df["Type"] == "Income", "Amount"].sum())
-        expense = float(self.df.loc[self.df["Type"] == "Expense", "Amount"].sum())
-        savings = income - expense
-        rate = (savings / income * 100) if income else 0.0
-        return income, expense, savings, rate
-
-    def _mark_dirty(self) -> None:
-        """Flag the current session as needing an autosave."""
-        self._dirty = True
+        return compute_totals(self.df)
 
     def load_csv(self) -> None:
         """Import one or more CSV files into the current session."""
@@ -575,21 +1277,36 @@ class FinanceApp(QWidget):
         )
         if not file_paths:
             return
+
+        default_acc = self.accounts[0] if self.accounts else "Cash"
+        frames: list[pd.DataFrame] = []
+        total_dropped = 0
         try:
-            frames = [self._normalize_dataframe(pd.read_csv(path)) for path in file_paths]
+            for path in file_paths:
+                raw = pd.read_csv(path)
+                norm, dropped = normalize_dataframe(raw, default_account=default_acc)
+                frames.append(norm)
+                total_dropped += dropped
         except Exception as exc:  # noqa: BLE001 - report import errors to the user
-            QMessageBox.critical(self, "Error", str(exc))
+            QMessageBox.critical(self, "Import Error", str(exc))
             return
 
-        merged = pd.concat(frames, ignore_index=True) if frames else self.df.iloc[0:0]
-        self.df = (
-            pd.concat([self.df, merged], ignore_index=True)
-            if not self.df.empty
-            else merged
-        )
-        self._mark_dirty()
-        self.sync_categories_accounts_from_data()
-        self.refresh_all()
+        incoming = pd.concat(frames, ignore_index=True) if frames else empty_dataframe()
+        merged, added, skipped_dups = merge_transactions(self.df, incoming, deduplicate=True)
+
+        if added > 0:
+            self._push_undo()
+            self.df = merged
+            self._mark_dirty()
+            self.sync_categories_accounts_from_data()
+            self.refresh_all()
+
+        msg = f"Imported {added} transaction(s)."
+        if skipped_dups:
+            msg += f" Skipped {skipped_dups} duplicate(s)."
+        if total_dropped:
+            msg += f" Ignored {total_dropped} invalid row(s)."
+        self.status_bar.showMessage(msg, 6000)
 
     def save_csv(self) -> None:
         """Export the current transactions to a CSV file."""
@@ -603,18 +1320,36 @@ class FinanceApp(QWidget):
             file_path += ".csv"
         try:
             self.df.to_csv(file_path, index=False)
+            self.status_bar.showMessage(f"Exported {len(self.df)} transactions to {file_path}", 5000)
         except Exception as exc:  # noqa: BLE001 - report export errors to the user
-            QMessageBox.critical(self, "Error", str(exc))
+            QMessageBox.critical(self, "Export Error", str(exc))
+
+    def clear_all_data(self) -> None:
+        """Clear all transactions after confirmation."""
+        if self.df.empty:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Clear All Transactions",
+            f"Delete all {len(self.df)} transactions from this session? (You can Undo before closing.)",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._push_undo()
+        self.df = empty_dataframe()
+        self._mark_dirty()
+        self.refresh_all()
+        self.status_bar.showMessage("All transactions cleared.", 4000)
 
     def add_transaction(self) -> None:
-        """Validate the entry form and append a transaction."""
+        """Validate the quick-entry form and append a transaction."""
         amount_text = self.amount_input.text().strip()
         try:
             amount = float(amount_text)
             if not math.isfinite(amount) or amount <= 0:
                 raise ValueError
         except ValueError:
-            QMessageBox.warning(self, "Error", "Amount must be a positive number.")
+            QMessageBox.warning(self, "Invalid Amount", "Amount must be a positive number.")
             return
 
         new_row = {
@@ -625,41 +1360,169 @@ class FinanceApp(QWidget):
             "Amount": amount,
             "Description": self.desc_input.text().strip(),
         }
+        self._push_undo()
         self.df = pd.concat([self.df, pd.DataFrame([new_row])], ignore_index=True)
         self._mark_dirty()
         self.sync_categories_accounts_from_data()
         self.refresh_all()
         self.amount_input.clear()
         self.desc_input.clear()
+        self.status_bar.showMessage("Transaction added.", 3500)
+
+    def open_add_transaction_dialog(self) -> None:
+        """Open the modal dialog to add a transaction."""
+        suggest = ai_features.suggest_category if ai_features else None
+        dlg = TransactionDialog(
+            self,
+            self.categories,
+            self.accounts,
+            suggest_fn=suggest,
+        )
+        if dlg.exec():
+            row = dlg.get_transaction()
+            self._push_undo()
+            self.df = pd.concat([self.df, pd.DataFrame([row])], ignore_index=True)
+            self._mark_dirty()
+            self.sync_categories_accounts_from_data()
+            self.refresh_all()
+            self.status_bar.showMessage("Transaction added.", 3500)
+
+    def _selected_df_indices(self) -> list[int]:
+        """Map selected table rows back to ``self.df`` indices."""
+        indices: list[int] = []
+        seen_rows: set[int] = set()
+        for item in self.table.selectedItems():
+            row = item.row()
+            if row in seen_rows:
+                continue
+            seen_rows.add(row)
+            date_item = self.table.item(row, 0)
+            if date_item is not None:
+                df_idx = date_item.data(INDEX_ROLE)
+                if df_idx is not None and df_idx in self.df.index:
+                    indices.append(int(df_idx))
+        return indices
+
+    def edit_selected_transaction(self) -> None:
+        """Edit the currently selected transaction in a modal dialog."""
+        indices = self._selected_df_indices()
+        if not indices:
+            QMessageBox.information(self, "No Selection", "Select a transaction row to edit.")
+            return
+        idx = indices[0]
+        row_data = self.df.loc[idx].to_dict()
+        suggest = ai_features.suggest_category if ai_features else None
+        dlg = TransactionDialog(
+            self,
+            self.categories,
+            self.accounts,
+            initial=row_data,
+            suggest_fn=suggest,
+        )
+        if dlg.exec():
+            updated = dlg.get_transaction()
+            self._push_undo()
+            for col in COLUMNS:
+                self.df.at[idx, col] = updated[col]
+            self._mark_dirty()
+            self.sync_categories_accounts_from_data()
+            self.refresh_all()
+            self.status_bar.showMessage("Transaction updated.", 3500)
+
+    def delete_selected_transactions(self) -> None:
+        """Delete all selected transaction rows after confirmation."""
+        indices = self._selected_df_indices()
+        if not indices:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Transactions",
+            f"Delete {len(indices)} selected transaction(s)?",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._push_undo()
+        self.df = self.df.drop(index=indices).reset_index(drop=True)
+        self._mark_dirty()
+        self.refresh_all()
+        self.status_bar.showMessage(f"Deleted {len(indices)} transaction(s).", 4000)
+
+    # ------------------------------------------------------------------
+    # Refresh & rendering
+    # ------------------------------------------------------------------
 
     def refresh_all(self) -> None:
-        """Refresh every dashboard component from the current data."""
-        self._ensure_dtypes()
-        income, expense, savings, rate = self._compute_totals()
-        self.update_dashboard(income, expense, savings, rate)
+        """Refresh every UI component from current data and settings."""
+        self.df = ensure_dtypes(self.df)
+        self._refresh_dropdown_choices()
+        self._refresh_period_selectors()
+        self._refresh_overview_metrics()
         self.update_table()
-        self.update_chart()
-        self.update_goal(savings)
+        self.update_budgets_view()
         self.autosave()
 
-    # ------------------------------------------------------------------
-    # Dashboard rendering
-    # ------------------------------------------------------------------
+    def _refresh_dropdown_choices(self) -> None:
+        """Keep quick-add and filter combo boxes synchronized with settings."""
+        self._sync_combo(self.category_input, self.categories)
+        self._sync_combo(self.account_input, self.accounts)
+        self._sync_combo(self.filter_cat_combo, ["All", *self.categories])
+        self._sync_combo(self.filter_acc_combo, ["All", *self.accounts])
+
+    @staticmethod
+    def _sync_combo(combo: QComboBox, items: list[str]) -> None:
+        current = combo.currentText()
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItems(items)
+            idx = combo.findText(current)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        finally:
+            combo.blockSignals(False)
+
+    def _refresh_period_selectors(self) -> None:
+        months = available_months(self.df)
+        self._sync_combo(self.overview_period_combo, ["All Time", *months])
+        # Budget limits are monthly, so comparing all-time spend against them is
+        # misleading. Default to the newest month and keep "All Time" only when
+        # there is no dated data to choose from.
+        budget_items = months if months else ["All Time"]
+        self._sync_combo(self.budget_month_combo, budget_items)
+
+    def _refresh_overview_metrics(self) -> None:
+        period = self.overview_period_combo.currentText()
+        if period and period != "All Time":
+            dates = pd.to_datetime(self.df["Date"], errors="coerce")
+            scoped_df = self.df.loc[dates.dt.to_period("M").astype(str) == period].copy()
+        else:
+            scoped_df = self.df
+
+        self.overview_empty_banner.setVisible(self.df.empty)
+        income, expense, savings, rate = compute_totals(scoped_df)
+        self.update_dashboard(income, expense, savings, rate)
+        total_savings = compute_totals(self.df)[2]
+        self.update_goal(total_savings)
+        self.update_chart(scoped_df)
+        self._update_accounts_summary(scoped_df)
+        self._update_recent_transactions(scoped_df)
 
     def update_dashboard(
         self, income: float, expense: float, savings: float, rate: float
     ) -> None:
-        """Update the summary card values."""
-        self.income_value.setText(self._format_currency(income))
-        self.expense_value.setText(self._format_currency(expense))
-        self.savings_value.setText(self._format_currency(savings))
+        """Update summary card values."""
+        self.income_value.setText(format_currency(income))
+        self.expense_value.setText(format_currency(expense))
+        self.savings_value.setText(format_currency(savings))
+        savings_color = "#7cff6b" if savings >= 0 else "#ff4d6d"
+        self.savings_value.setStyleSheet(
+            f"font-size: 17px; font-weight: bold; color: {savings_color}; border: none;"
+        )
         self.rate_value.setText(f"{rate:.1f}%")
 
     @staticmethod
     def _format_currency(value: float) -> str:
-        """Format a value as currency with the sign before the dollar symbol."""
-        sign = "-" if value < 0 else ""
-        return f"{sign}${abs(value):,.2f}"
+        return format_currency(value)
 
     def set_savings_goal(self) -> None:
         """Prompt the user for a new savings target."""
@@ -668,180 +1531,323 @@ class FinanceApp(QWidget):
         )
         if ok:
             self.savings_goal = value
-            self.goal_label.setText(
-                f"Savings Goal Progress (Goal: ${self.savings_goal:,.2f})"
-            )
+            self._persist_settings()
             self.update_goal(self._compute_totals()[2])
 
     def update_goal(self, savings: float) -> None:
-        """Update the savings-goal progress bar."""
+        """Update the savings-goal progress bar and label."""
         if self.savings_goal <= 0:
             self.goal_bar.setValue(0)
+            self.goal_label.setText("Savings Goal Progress")
             return
-        percent = max(0, min(int((savings / self.savings_goal) * 100), 100))
-        self.goal_bar.setValue(percent)
-
-    def update_table(self) -> None:
-        """Render the transaction table."""
-        self.table.setUpdatesEnabled(False)
-        try:
-            self.table.setRowCount(len(self.df))
-            self.table.setColumnCount(len(COLUMNS))
-            self.table.setHorizontalHeaderLabels(COLUMNS)
-
-            display_df = self.df.copy()
-            if "Date" in display_df.columns:
-                display_df["Date"] = (
-                    pd.to_datetime(display_df["Date"], errors="coerce")
-                    .dt.strftime("%Y-%m-%d")
-                    .fillna("")
-                )
-
-            for row_index, row in enumerate(display_df.to_numpy()):
-                for column_index, value in enumerate(row):
-                    text = "" if pd.isna(value) else str(value)
-                    self.table.setItem(row_index, column_index, QTableWidgetItem(text))
-        finally:
-            self.table.setUpdatesEnabled(True)
-
-    def update_chart(self) -> None:
-        """Render the cash-flow line chart and expense donut chart."""
-        fig = self.canvas.figure
-        fig.clear()
-        fig.patch.set_facecolor("#121212")
-
-        grid = fig.add_gridspec(2, 1, height_ratios=(1.2, 1.0))
-        ax1 = fig.add_subplot(grid[0])
-        ax2 = fig.add_subplot(grid[1])
-        ax1.set_facecolor("#161616")
-        ax2.set_facecolor("#161616")
-        ax1.set_title("Cash Flow", color="white", fontsize=11, pad=10)
-        ax2.set_title("Expenses by Category", color="white", fontsize=11, pad=10)
-
-        if self.df.empty:
-            ax1.text(
-                0.5,
-                0.5,
-                "No transaction data yet",
-                ha="center",
-                va="center",
-                color="#888",
-                transform=ax1.transAxes,
-            )
-            ax1.set_xticks([])
-            ax1.set_yticks([])
-            ax2.axis("off")
-            fig.tight_layout(pad=1.5)
-            self.canvas.draw()
-            return
-
-        plot_df = self.df.copy()
-        plot_df["Date"] = pd.to_datetime(plot_df["Date"], errors="coerce")
-        plot_df["Amount"] = pd.to_numeric(plot_df["Amount"], errors="coerce")
-        plot_df = plot_df.dropna(subset=["Date", "Amount"])
-        if plot_df.empty:
-            ax1.text(
-                0.5,
-                0.5,
-                "No valid transaction dates",
-                ha="center",
-                va="center",
-                color="#888",
-                transform=ax1.transAxes,
-            )
-            ax1.set_xticks([])
-            ax1.set_yticks([])
-            ax2.axis("off")
-            fig.tight_layout(pad=1.5)
-            self.canvas.draw()
-            return
-
-        month_index = plot_df["Date"].dt.to_period("M")
-        monthly = (
-            plot_df.groupby([month_index, "Type"])["Amount"]
-            .sum()
-            .unstack(fill_value=0)
+        pct_raw = (savings / self.savings_goal) * 100.0
+        clamped = max(0, min(int(pct_raw), 100))
+        self.goal_bar.setValue(clamped)
+        self.goal_label.setText(
+            f"Savings Goal Progress: {format_currency(savings)} / "
+            f"{format_currency(self.savings_goal)} ({max(0.0, pct_raw):.1f}%)"
         )
-        monthly["Savings"] = monthly.get("Income", 0) - monthly.get("Expense", 0)
-        monthly = monthly.reindex(columns=["Income", "Expense", "Savings"], fill_value=0)
-        monthly.index = monthly.index.astype(str)
 
-        if not monthly.empty:
-            monthly.plot(
-                ax=ax1,
-                color=LINE_COLORS,
-                linewidth=2.0,
-                marker="o",
-                markersize=3,
-            )
-
-        ax1.set_xlabel("")
-        ax1.tick_params(colors="gray", labelsize=8)
-        ax1.grid(color="#222", alpha=0.8)
-
-        legend = ax1.legend(fontsize=8, loc="upper left")
-        if legend:
-            legend.get_frame().set_facecolor("#161616")
-            legend.get_frame().set_edgecolor("#333")
-            for text in legend.get_texts():
-                text.set_color("white")
-
-        category = (
-            plot_df.loc[plot_df["Type"] == "Expense"]
-            .groupby("Category")["Amount"]
-            .sum()
-            .astype(float)
-        )
-        category = category[category > 0]
-        if not category.empty:
-            total_value = float(category.sum())
-            wedges, _ = ax2.pie(
-                category.values,
-                colors=PIE_COLORS,
-                wedgeprops={"edgecolor": "#161616", "linewidth": 2.0, "width": 0.45},
-                startangle=90,
-            )
-            legend_labels = [
-                f"{cat} ({value / total_value * 100:.0f}%)"
-                for cat, value in zip(category.index, category.values)
-            ]
-            ax2.legend(
-                wedges,
-                legend_labels,
-                loc="center left",
-                bbox_to_anchor=(0.85, 0.5),
-                fontsize=8,
-                frameon=False,
-                labelcolor="white",
-            )
-        else:
-            ax2.axis("off")
-
-        fig.tight_layout(pad=1.5, h_pad=3.0)
+    def update_chart(self, scoped_df: pd.DataFrame | None = None) -> None:
+        """Render the cash-flow and expense donut charts."""
+        target_df = self.df if scoped_df is None else scoped_df
+        render_overview_charts(self.canvas.figure, target_df)
         self.canvas.draw()
 
+    def _update_accounts_summary(self, scoped_df: pd.DataFrame) -> None:
+        rows = compute_account_balances(scoped_df)
+        self.accounts_table.setRowCount(len(rows))
+        for r, item in enumerate(rows):
+            self.accounts_table.setItem(r, 0, QTableWidgetItem(item["account"]))
+            inc_item = QTableWidgetItem(format_compact_currency(item["income"]))
+            inc_item.setToolTip(format_currency(item["income"]))
+            inc_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            exp_item = QTableWidgetItem(format_compact_currency(item["expense"]))
+            exp_item.setToolTip(format_currency(item["expense"]))
+            exp_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            net_item = QTableWidgetItem(format_compact_currency(item["net"]))
+            net_item.setToolTip(format_currency(item["net"]))
+            net_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            net_item.setForeground(QColor("#7cff6b" if item["net"] >= 0 else "#ff4d6d"))
+            self.accounts_table.setItem(r, 1, inc_item)
+            self.accounts_table.setItem(r, 2, exp_item)
+            self.accounts_table.setItem(r, 3, net_item)
+
+    def _update_recent_transactions(self, scoped_df: pd.DataFrame) -> None:
+        self.recent_table.clearSpans()
+        if scoped_df.empty:
+            self.recent_table.setRowCount(1)
+            message = (
+                "No transactions yet"
+                if self.df.empty
+                else "No transactions in this period"
+            )
+            empty_item = QTableWidgetItem(message)
+            empty_item.setForeground(QColor("#777777"))
+            empty_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.recent_table.setItem(0, 0, empty_item)
+            self.recent_table.setSpan(0, 0, 1, 4)
+            return
+        recent = scoped_df.sort_values("Date", ascending=False).head(8)
+        self.recent_table.setRowCount(len(recent))
+        for r, (_, row) in enumerate(recent.iterrows()):
+            dt = pd.to_datetime(row["Date"], errors="coerce")
+            date_str = dt.strftime("%b %d") if pd.notna(dt) else ""
+            date_item = QTableWidgetItem(date_str)
+            if pd.notna(dt):
+                date_item.setToolTip(dt.strftime("%Y-%m-%d"))
+            amt = float(row["Amount"])
+            is_income = row["Type"] == "Income"
+            amt_text = (
+                f"+{format_currency_short(amt)}"
+                if is_income
+                else f"-{format_currency_short(amt)}"
+            )
+
+            cat_text = str(row["Category"])
+            cat_item = QTableWidgetItem(cat_text)
+            cat_item.setToolTip(cat_text)
+            self.recent_table.setItem(r, 0, date_item)
+            self.recent_table.setItem(r, 1, cat_item)
+            amt_item = QTableWidgetItem(amt_text)
+            amt_item.setToolTip(
+                f"+{format_currency(amt)}" if is_income else f"-{format_currency(amt)}"
+            )
+            amt_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            amt_item.setForeground(QColor("#7cff6b" if is_income else "#ff4d6d"))
+            self.recent_table.setItem(r, 2, amt_item)
+            desc_text = str(row.get("Description", ""))
+            desc_item = QTableWidgetItem(desc_text)
+            desc_item.setToolTip(desc_text)
+            self.recent_table.setItem(r, 3, desc_item)
+
+    def update_table(self) -> None:
+        """Filter and render the main transactions table."""
+        date_from = None
+        date_to = None
+        if self.date_filter_chk.isChecked():
+            date_from = pd.Timestamp(self.filter_from_date.date().toPyDate())
+            date_to = pd.Timestamp(self.filter_to_date.date().toPyDate())
+
+        filtered = filter_transactions(
+            self.df,
+            search=self.search_input.text(),
+            tx_type=self.filter_type_combo.currentText(),
+            category=self.filter_cat_combo.currentText(),
+            account=self.filter_acc_combo.currentText(),
+            date_from=date_from,
+            date_to=date_to,
+        )
+
+        f_inc, f_exp, f_net, _ = compute_totals(filtered)
+        self.filtered_summary_label.setText(
+            f"{len(filtered)} of {len(self.df)} transactions  |  "
+            f"Income: {format_currency(f_inc)}  |  "
+            f"Expenses: {format_currency(f_exp)}  |  "
+            f"Net: {format_currency(f_net)}"
+        )
+
+        if filtered.empty:
+            if self.df.empty:
+                self.tx_empty_title.setText("No transactions yet")
+                self.tx_empty_hint.setText(
+                    "Add your first transaction above or import a CSV from the sidebar."
+                )
+            else:
+                self.tx_empty_title.setText("No matching transactions")
+                self.tx_empty_hint.setText(
+                    "Try clearing a filter or widening the date range."
+                )
+            self.tx_stack.setCurrentWidget(self.tx_empty)
+        else:
+            self.tx_stack.setCurrentWidget(self.table)
+
+        # Sort newest first before populating, temporarily disabling header sorting
+        if not filtered.empty:
+            filtered = filtered.sort_values("Date", ascending=False)
+
+        self.table.setSortingEnabled(False)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(filtered))
+            for row_pos, (df_idx, row) in enumerate(filtered.iterrows()):
+                dt = pd.to_datetime(row["Date"], errors="coerce")
+                date_str = dt.strftime("%Y-%m-%d") if pd.notna(dt) else ""
+                date_item = QTableWidgetItem(date_str)
+                date_item.setData(INDEX_ROLE, int(df_idx))
+
+                tx_type = str(row["Type"])
+                type_item = QTableWidgetItem(tx_type)
+                type_item.setForeground(
+                    QColor("#7cff6b" if tx_type == "Income" else "#ff4d6d")
+                )
+
+                cat_item = QTableWidgetItem(str(row["Category"]))
+                acc_item = QTableWidgetItem(str(row["Account"]))
+
+                amt = float(row["Amount"])
+                amt_item = NumericTableItem(format_currency(amt), amt)
+                amt_item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+
+                desc_item = QTableWidgetItem(str(row.get("Description", "")))
+                desc_item.setToolTip(str(row.get("Description", "")))
+
+                self.table.setItem(row_pos, 0, date_item)
+                self.table.setItem(row_pos, 1, type_item)
+                self.table.setItem(row_pos, 2, cat_item)
+                self.table.setItem(row_pos, 3, acc_item)
+                self.table.setItem(row_pos, 4, amt_item)
+                self.table.setItem(row_pos, 5, desc_item)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self.table.setSortingEnabled(True)
+
+    def update_budgets_view(self) -> None:
+        """Render the budgets table and chart for the selected period."""
+        month = self.budget_month_combo.currentText()
+        rows = compute_budget_progress(self.df, self.budgets, month=month)
+        self.budget_table.setRowCount(len(rows))
+        for r, item in enumerate(rows):
+            cat_item = QTableWidgetItem(item["category"])
+            spent_item = QTableWidgetItem(format_currency_short(item["spent"]))
+            spent_item.setToolTip(format_currency(item["spent"]))
+            spent_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+            limit_text = format_currency_short(item["limit"]) if item["limit"] > 0 else "Unset"
+            limit_item = QTableWidgetItem(limit_text)
+            if item["limit"] > 0:
+                limit_item.setToolTip(format_currency(item["limit"]))
+            limit_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+            rem_text = format_currency_short(item["remaining"]) if item["limit"] > 0 else "-"
+            rem_item = QTableWidgetItem(rem_text)
+            if item["limit"] > 0:
+                rem_item.setToolTip(format_currency(item["remaining"]))
+            rem_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if item["limit"] > 0 and item["remaining"] < 0:
+                rem_item.setForeground(QColor("#ff4d6d"))
+
+            pct_text = f"{item['percent']:.0f}%" if item["limit"] > 0 else "-"
+            pct_item = QTableWidgetItem(pct_text)
+            pct_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+            status_item = QTableWidgetItem(
+                {
+                    "Over Budget": "Over",
+                    "Near Limit": "Near",
+                    "On Track": "On Track",
+                    "No Budget": "No Budget",
+                }.get(item["status"], item["status"])
+            )
+            status_item.setToolTip(item["status"])
+            status_colors = {
+                "Over Budget": "#ff4d6d",
+                "Near Limit": BRAND_YELLOW,
+                "On Track": "#7cff6b",
+                "No Budget": "#00c8ff",
+            }
+            status_item.setForeground(QColor(status_colors.get(item["status"], "#cccccc")))
+
+            self.budget_table.setItem(r, 0, cat_item)
+            self.budget_table.setItem(r, 1, spent_item)
+            self.budget_table.setItem(r, 2, limit_item)
+            self.budget_table.setItem(r, 3, rem_item)
+            self.budget_table.setItem(r, 4, pct_item)
+            self.budget_table.setItem(r, 5, status_item)
+
+        render_budget_chart(self.budget_canvas.figure, rows)
+        self.budget_canvas.draw()
+
+    def edit_selected_budget(self) -> None:
+        """Set or update the monthly budget limit for a category."""
+        row = self.budget_table.currentRow()
+        if row >= 0 and self.budget_table.item(row, 0) is not None:
+            category = self.budget_table.item(row, 0).text()
+        else:
+            category, ok = QInputDialog.getItem(
+                self, "Select Category", "Category:", self.categories, 0, False
+            )
+            if not ok or not category:
+                return
+
+        current_limit = float(self.budgets.get(category, 300.0))
+        value, ok = QInputDialog.getDouble(
+            self,
+            f"Budget for {category}",
+            "Monthly budget limit ($0 removes budget):",
+            current_limit,
+            0.0,
+            1_000_000.0,
+            2,
+        )
+        if ok:
+            if value <= 0:
+                self.budgets.pop(category, None)
+            else:
+                self.budgets[category] = value
+            self._persist_settings()
+            self.update_budgets_view()
+            self.status_bar.showMessage(f"Updated budget for {category}.", 3500)
+
     def export_chart(self) -> None:
-        """Save the current chart as a PNG image."""
+        """Save the active chart canvas as a PNG image."""
         path, _ = QFileDialog.getSaveFileName(self, "Save Chart", "", "PNG Files (*.png)")
         if not path:
             return
         if not path.lower().endswith(".png"):
             path += ".png"
+        figure = (
+            self.budget_canvas.figure
+            if self.pages.currentIndex() == 2
+            else self.canvas.figure
+        )
         try:
-            self.canvas.figure.savefig(path)
+            figure.savefig(path, dpi=150)
+            self.status_bar.showMessage(f"Saved chart to {path}", 4500)
         except Exception as exc:  # noqa: BLE001 - report export errors to the user
             QMessageBox.critical(self, "Error", str(exc))
-
-    def apply_style(self) -> None:
-        """Apply the application-wide stylesheet."""
-        self.setStyleSheet(UI_STYLE)
 
     # ------------------------------------------------------------------
     # AI actions
     # ------------------------------------------------------------------
 
+    def _refresh_ai_status_ui(self) -> None:
+        if ai_features is None:
+            text = "AI Unavailable"
+            online = False
+        else:
+            online, text = ai_features.get_ai_status()
+        color = "#7cff6b" if online else BRAND_YELLOW
+        display_text = (
+            "Offline Engine"
+            if not online and text == "Offline Analytics Engine"
+            else text
+        )
+        self.ai_status_label.setText(f"Mode: {display_text}")
+        self.ai_status_label.setToolTip(
+            "Using local analytics. Configure an API key for online AI."
+            if not online
+            else f"Connected to {text}."
+        )
+        self.ai_status_label.setStyleSheet(
+            f"background: #1a1a1a; border: 1px solid {color}; border-radius: 5px; "
+            f"padding: 5px 10px; font-size: 12px; color: {color};"
+        )
+        self.sidebar_ai_badge.setText(f"AI: {display_text}")
+        self.sidebar_ai_badge.setToolTip(
+            "Using local analytics. Configure an API key for online AI."
+            if not online
+            else f"Connected to {text}."
+        )
+        self.sidebar_ai_badge.setStyleSheet(
+            f"background: #1d1d1d; color: {color}; border: 1px solid #2a2a2a; "
+            "border-radius: 5px; padding: 6px 8px; font-size: 11px; "
+            "font-weight: normal; letter-spacing: 0px; margin-top: 0px;"
+        )
+
     def _check_ai_ready(self) -> bool:
-        """Return whether the optional AI module imported successfully."""
         if ai_features is None:
             QMessageBox.warning(
                 self,
@@ -852,7 +1858,6 @@ class FinanceApp(QWidget):
         return True
 
     def _set_ai_buttons_enabled(self, enabled: bool) -> None:
-        """Enable or disable every AI action button."""
         for button in (
             self.ai_insights_btn,
             self.ai_category_btn,
@@ -861,17 +1866,19 @@ class FinanceApp(QWidget):
             self.ai_chat_btn,
         ):
             button.setEnabled(enabled)
+        self.ai_loading_bar.setVisible(not enabled)
 
     def _run_ai_task(
         self,
         worker: Callable[[], str | None],
         on_success: Callable[[str], None],
+        status_text: str = "Running AI analysis...",
     ) -> None:
-        """Run an AI task on a worker thread and restore the UI afterwards."""
         if self.ai_thread is not None and self.ai_thread.isRunning():
             return
 
         self._set_ai_buttons_enabled(False)
+        self.status_bar.showMessage(status_text)
         thread = AIWorker(worker)
         self.ai_thread = thread
         thread.finished_signal.connect(on_success)
@@ -880,78 +1887,86 @@ class FinanceApp(QWidget):
         thread.start()
 
     def _on_ai_finished(self) -> None:
-        """Restore AI controls after a worker completes."""
         self._set_ai_buttons_enabled(True)
         thread = self.ai_thread
         self.ai_thread = None
         if thread is not None:
             thread.deleteLater()
+        self.status_bar.showMessage("Ready", 2500)
 
     def run_ai_insights(self) -> None:
-        """Request AI spending insights."""
+        """Request spending insights and render in the AI Hub report panel."""
         if not self._check_ai_ready() or ai_features is None:
             return
         df = self.df.copy()
         self._run_ai_task(
             lambda: ai_features.analyze_spending(df),
-            self._show_ai_insights,
+            lambda res: self._display_ai_report("Financial Insights", res),
+            "Generating financial insights...",
         )
 
-    def _show_ai_insights(self, result: str) -> None:
-        """Display AI spending insights."""
-        QMessageBox.information(self, "AI Financial Insights", result)
-
     def run_ai_budget_advisor(self) -> None:
-        """Request AI budget advice."""
+        """Request budget advice and render in the AI Hub report panel."""
         if not self._check_ai_ready() or ai_features is None:
             return
         df = self.df.copy()
         budgets = dict(self.budgets)
         self._run_ai_task(
             lambda: ai_features.budget_advice(df, budgets),
-            self._show_ai_budget,
+            lambda res: self._display_ai_report("Budget Advisor", res),
+            "Evaluating budgets...",
         )
 
-    def _show_ai_budget(self, result: str) -> None:
-        """Display AI budget advice."""
-        QMessageBox.information(self, "AI Budget Advisor", result)
-
     def run_ai_fraud_check(self) -> None:
-        """Request an AI unusual-spending check."""
+        """Request anomaly/duplicate check and render in the AI Hub report panel."""
         if not self._check_ai_ready() or ai_features is None:
             return
         df = self.df.copy()
         self._run_ai_task(
             lambda: ai_features.detect_unusual_spending(df),
-            self._show_ai_fraud,
+            lambda res: self._display_ai_report("Fraud & Anomaly Check", res),
+            "Scanning transactions for anomalies...",
         )
 
-    def _show_ai_fraud(self, result: str) -> None:
-        """Display AI fraud-check results."""
-        QMessageBox.information(self, "AI Fraud Detection", result)
+    def _display_ai_report(self, title: str, result: str) -> None:
+        self.ai_report_view.setPlainText(f"=== {title} ===\n\n{result}")
+        self.ai_report_stack.setCurrentWidget(self.ai_report_view)
+        self._switch_page(3)
 
     def run_ai_chat(self) -> None:
-        """Ask the AI assistant a question about the current data."""
+        """Send the chat input question to the assistant."""
+        question = self.chat_input.text().strip()
+        if not question:
+            return
+        self.chat_input.clear()
+        self._send_chat_question(question)
+
+    def _send_chat_question(self, question: str) -> None:
         if not self._check_ai_ready() or ai_features is None:
             return
-        question, ok = QInputDialog.getMultiLineText(
-            self, "AI Assistant Chat", "Ask a question about your finances:"
-        )
-        if not ok or not question.strip():
-            return
+        self._append_chat_message("You", question)
         df = self.df.copy()
-        question = question.strip()
+        history = list(self._chat_history)
+        self._chat_history.append({"role": "user", "content": question})
         self._run_ai_task(
-            lambda: ai_features.chat_assistant(df, question),
-            self._show_ai_chat,
+            lambda: ai_features.chat_assistant(df, question, history=history),
+            self._on_chat_response,
+            "Thinking...",
         )
 
-    def _show_ai_chat(self, result: str) -> None:
-        """Display an AI chat response."""
-        QMessageBox.information(self, "AI Assistant Chat", result)
+    def _on_chat_response(self, result: str) -> None:
+        self._chat_history.append({"role": "assistant", "content": result})
+        self._append_chat_message("Assistant", result)
+
+    def _append_chat_message(self, sender: str, text: str) -> None:
+        self.chat_log.append(f"[{sender}]\n{text}\n")
+
+    def _clear_chat(self) -> None:
+        self._chat_history.clear()
+        self.chat_log.clear()
 
     def run_ai_category(self) -> None:
-        """Suggest a category for the current description."""
+        """Suggest a category for the quick-entry description."""
         if not self._check_ai_ready() or ai_features is None:
             return
         description = self.desc_input.text().strip()
@@ -964,94 +1979,114 @@ class FinanceApp(QWidget):
         self._run_ai_task(
             lambda: ai_features.suggest_category(description, categories),
             self._apply_ai_category,
+            "Suggesting category...",
         )
 
     def _apply_ai_category(self, category: str) -> None:
-        """Select the category suggested by the AI."""
         if category:
             index = self.category_input.findText(category)
             if index >= 0:
                 self.category_input.setCurrentIndex(index)
+                self.status_bar.showMessage(f"Suggested category: {category}", 3000)
 
     def _show_ai_error(self, message: str) -> None:
-        """Display an AI execution error."""
         QMessageBox.warning(self, "AI Execution Note", message)
 
     # ------------------------------------------------------------------
-    # Categories, accounts, and updates
+    # Categories, accounts, settings, and updates
     # ------------------------------------------------------------------
 
     def manage_categories(self) -> None:
-        """Add or remove transaction categories."""
-        action, ok = QInputDialog.getItem(
+        """Add, rename, or remove categories."""
+        counts = (
+            self.df["Category"].value_counts().to_dict()
+            if not self.df.empty and "Category" in self.df.columns
+            else {}
+        )
+        dlg = ManageItemsDialog(
             self,
             "Manage Categories",
-            "Action:",
-            ["Add Category", "Remove Category"],
-            0,
-            False,
+            "Category",
+            self.categories,
+            {str(k): int(v) for k, v in counts.items()},
+            min_items=1,
         )
-        if not ok:
-            return
-        if action == "Add Category":
-            name, ok = QInputDialog.getText(self, "Add", "Category name:")
-            name = name.strip()
-            if ok and name and name not in self.categories:
-                self.categories.append(name)
-                self.category_input.addItem(name)
-        elif self.categories:
-            name, ok = QInputDialog.getItem(
-                self, "Remove", "Select:", self.categories, 0, False
-            )
-            if ok and name in self.categories:
-                self.categories.remove(name)
-                self.budgets.pop(name, None)
-                index = self.category_input.findText(name)
-                if index >= 0:
-                    self.category_input.removeItem(index)
+        if dlg.exec():
+            if dlg.renames and not self.df.empty:
+                self._push_undo()
+                self.df["Category"] = self.df["Category"].replace(dlg.renames)
+                for old_name, new_name in dlg.renames.items():
+                    if old_name in self.budgets:
+                        self.budgets[new_name] = self.budgets.pop(old_name)
+                self._mark_dirty()
+            self.categories = dlg.get_items()
+            for cat in list(self.budgets.keys()):
+                if cat not in self.categories and cat not in set(
+                    self.df["Category"].dropna().astype(str) if not self.df.empty else []
+                ):
+                    self.budgets.pop(cat, None)
+            self._persist_settings()
+            self.refresh_all()
 
     def manage_accounts(self) -> None:
-        """Add or remove accounts."""
-        action, ok = QInputDialog.getItem(
+        """Add, rename, or remove accounts."""
+        counts = (
+            self.df["Account"].value_counts().to_dict()
+            if not self.df.empty and "Account" in self.df.columns
+            else {}
+        )
+        dlg = ManageItemsDialog(
             self,
             "Manage Accounts",
-            "Action:",
-            ["Add Account", "Remove Account"],
-            0,
-            False,
+            "Account",
+            self.accounts,
+            {str(k): int(v) for k, v in counts.items()},
+            min_items=1,
         )
-        if not ok:
-            return
-        if action == "Add Account":
-            name, ok = QInputDialog.getText(self, "Add", "Account name:")
-            name = name.strip()
-            if ok and name and name not in self.accounts:
-                self.accounts.append(name)
-                self.account_input.addItem(name)
-        elif len(self.accounts) > 1:
-            name, ok = QInputDialog.getItem(
-                self, "Remove", "Select:", self.accounts, 0, False
-            )
-            if ok and name in self.accounts:
-                self.accounts.remove(name)
-                index = self.account_input.findText(name)
-                if index >= 0:
-                    self.account_input.removeItem(index)
+        if dlg.exec():
+            if dlg.renames and not self.df.empty:
+                self._push_undo()
+                self.df["Account"] = self.df["Account"].replace(dlg.renames)
+                self._mark_dirty()
+            self.accounts = dlg.get_items()
+            self._persist_settings()
+            self.refresh_all()
+
+    def open_settings(self) -> None:
+        """Open application and AI settings dialog."""
+        ai_cfg = ai_features.load_ai_config() if ai_features else {}
+        dlg = SettingsDialog(self, self.savings_goal, ai_cfg)
+        if dlg.exec():
+            vals = dlg.values()
+            self.savings_goal = vals["savings_goal"]
+            self._persist_settings()
+            if ai_features is not None:
+                ai_features.save_ai_config(
+                    api_key=vals["api_key"],
+                    model=vals["model"],
+                    base_url=vals["base_url"],
+                )
+            self._refresh_ai_status_ui()
+            self.update_goal(self._compute_totals()[2])
+            self.status_bar.showMessage("Settings saved.", 3500)
 
     def sync_categories_accounts_from_data(self) -> None:
         """Add categories and accounts discovered in loaded data."""
         if self.df.empty:
             return
+        changed = False
         if "Category" in self.df.columns:
             for name in sorted(set(self.df["Category"].dropna().astype(str))):
                 if name and name not in self.categories:
                     self.categories.append(name)
-                    self.category_input.addItem(name)
+                    changed = True
         if "Account" in self.df.columns:
             for name in sorted(set(self.df["Account"].dropna().astype(str))):
                 if name and name not in self.accounts:
                     self.accounts.append(name)
-                    self.account_input.addItem(name)
+                    changed = True
+        if changed:
+            self._persist_settings()
 
     def check_for_updates_async(self) -> None:
         """Check for a newer release in the background."""
@@ -1062,7 +2097,6 @@ class FinanceApp(QWidget):
         ).start()
 
     def _check_for_updates_worker(self) -> None:
-        """Fetch version metadata and notify the UI when an update exists."""
         try:
             request = urllib.request.Request(
                 UPDATE_URL,
@@ -1079,10 +2113,7 @@ class FinanceApp(QWidget):
             return
 
     def _show_update_available(self, latest: str) -> None:
-        """Show the update notification on the GUI thread."""
-        QMessageBox.information(
-            self, "Update Available", f"Version {latest} is available."
-        )
+        self.status_bar.showMessage(f"Update available: v{latest}", 10000)
 
     @staticmethod
     def normalize_version(version: str) -> tuple[int, ...]:
@@ -1104,8 +2135,13 @@ class FinanceApp(QWidget):
         return candidate_parts > current_parts
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Flush pending changes when the window closes."""
+        """Flush pending changes and cleanly stop background AI threads."""
         self.autosave()
+        self._persist_settings()
+        thread = self.ai_thread
+        if thread is not None and thread.isRunning():
+            thread.quit()
+            thread.wait(3000)
         super().closeEvent(event)
 
 

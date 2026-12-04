@@ -1,27 +1,19 @@
 # Finance Tracker Pro
 
-A full desktop finance app built solo with PyQt6, pandas, and matplotlib — GUI development, data handling, and live charting, plus optional AI-powered insights via the OpenAI API.
+A desktop personal finance application built with PyQt6, pandas, and matplotlib, with optional OpenAI-powered insights and a built-in offline analytics engine.
 
-Track income, expenses, savings, accounts, and categories with a clean dashboard and charts. Your session is autosaved and restored automatically, so you can close the app and pick up right where you left off. Optional AI features provide insights, budget advice, fraud checks, chat, and smart category suggestions.
+Track income, expenses, savings goals, accounts, and monthly category budgets across a multi-page workspace (`Overview`, `Transactions`, `Budgets`, and `AI Hub`). Your transactions and preferences are automatically saved to `data/autosave.csv` and `data/settings.json` (`data/settings.json` is a local, git-ignored file).
 
 ---
 
 ## Features
 
-- Import one or multiple CSV files at once
-- Manual transaction entry
-- Multi-account support
-- Category management
-- Financial dashboard cards (income, expenses, savings, rate)
-- Income vs expense trend chart
-- Expense distribution pie chart
-- Savings goal progress tracking
-- Transaction table view
-- Export charts as images
-- Autosave to `autosave.csv`, restored automatically on the next launch
-- Editable savings goal, right from the dashboard
-- Optional AI insights, budget advice, fraud check, chat, and category suggestion
-- Automatic update check (version.json)
+- **Overview Dashboard**: KPI summary cards (Income, Expenses, Net Savings, Savings Rate), period filter, editable savings goal progress bar, account balances summary, recent transactions, monthly cash flow chart, and expense donut breakdown.
+- **Transaction Workspace**: Add, edit, multi-select delete, undo changes, sort numerically/by date, and filter live by search text, type, category, account, or date range.
+- **CSV Import & Export**: Import one or multiple CSV files with automatic validation and duplicate detection, or export your transactions and charts (`PNG`).
+- **Budgets**: View and edit monthly category budget limits with utilization progress bars and a Budget vs. Actual chart.
+- **AI Hub & Offline Analytics**: Financial insights, budget advisor, statistical outlier & duplicate-charge detector, auto-categorization, and persistent conversational assistant — works offline out of the box or with OpenAI-compatible APIs.
+- **Persistent Settings**: Categories, accounts (including renaming across existing transactions), category budgets, savings goal, and AI settings are saved automatically.
 
 ---
 
@@ -36,8 +28,24 @@ pip install -r requirements.txt
 ### 2. Run the app
 
 ```bash
-python main.py
+python src/main.py
 ```
+
+### 3. Run tests
+
+```bash
+pytest
+```
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+N` | Add a transaction |
+| `Ctrl+F` | Focus the transaction search box |
+| `Ctrl+S` | Save immediately |
+| `Ctrl+E` | Export CSV |
+| `Ctrl+1` … `Ctrl+4` | Switch workspace pages |
 
 ---
 
@@ -47,30 +55,30 @@ The app accepts CSV files with these columns:
 
 ```csv
 Date,Type,Category,Account,Amount,Description
-2025-01-01,Income,Salary,Bank,3000,Monthly salary
-2025-01-02,Expense,Food,Cash,50,Groceries
-2025-01-03,Expense,Transport,Credit Card,20,Taxi
+2026-01-01,Income,Salary,Bank,3000,Monthly salary
+2026-01-02,Expense,Food,Cash,50,Groceries
+2026-01-03,Expense,Transport,Card,20,Taxi
 ```
 
 Required fields:
 
-- `Date` (YYYY-MM-DD)
+- `Date` (`YYYY-MM-DD`)
 - `Type` (`Income` or `Expense`)
-- `Amount` (numeric)
+- `Amount` (positive numeric value)
 
 Optional fields:
 
 - `Category` (defaults to `Other`)
-- `Account` (defaults to the first account)
+- `Account` (defaults to your first configured account)
 - `Description` (optional)
 
-The repo ships with a sample `autosave.csv` (example data) so you can try the app immediately — feel free to delete it, the app will start fresh and create a new one.
+The repo ships with a sample `data/autosave.csv` so you can try the app immediately.
 
 ---
 
 ## AI Setup (Optional)
 
-Create `ai_config.json` next to `main.py`:
+You can configure your API key, model, and custom base URL directly inside the app via **Settings** (or **AI Hub → Configure AI**), which writes `ai_config.json` in the project root:
 
 ```json
 {
@@ -79,43 +87,25 @@ Create `ai_config.json` next to `main.py`:
 }
 ```
 
-Or set environment variables:
+`ai_config.json` is git-ignored so an accidental commit cannot leak your key. Never commit an API key to the repository.
+
+Or use environment variables:
 
 ```bash
 setx OPENAI_API_KEY "your-key"
 setx OPENAI_MODEL "gpt-4o-mini"
-```
-
-Optional for custom endpoints:
-
-```bash
 setx OPENAI_BASE_URL "https://your-endpoint"
 ```
 
-Notes:
-
-- Keep `ai_config.json` out of source control (already in `.gitignore`).
-- AI calls time out after ~20s and show an error if network or key is invalid.
-
----
-
-## Usage
-
-- **Load CSV**: Import one or multiple files
-- **Save CSV**: Export all transactions
-- **Add**: Manually add a transaction
-- **Manage Categories / Accounts**: Add or remove list items
-- **AI buttons**: Get insights, budget advice, fraud checks, chat answers, or category suggestions
-- **Export Chart**: Save charts as PNG
+When no API key is set (or quota is exceeded), all AI features automatically use the built-in offline statistical and rule-based engine.
 
 ---
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+
 - PyQt6
 - pandas
 - matplotlib
-- openai (optional for AI features)
-
----
+- qtawesome
+- openai (optional for online AI features)
