@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 import qtawesome as qta
-from PyQt6.QtCore import QDate
+from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtWidgets import (
     QComboBox,
     QDateEdit,
@@ -179,7 +179,7 @@ class ManageItemsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.setMinimumSize(420, 360)
+        self.setMinimumSize(440, 440)
         self._noun = noun
         self._items = list(items)
         self._usage_counts = dict(usage_counts)
@@ -193,6 +193,10 @@ class ManageItemsDialog(QDialog):
         layout.addWidget(hint)
 
         self.list_widget = QListWidget()
+        self.list_widget.setMinimumHeight(260)
+        self.list_widget.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         layout.addWidget(self.list_widget, stretch=1)
 
         add_row = QHBoxLayout()
@@ -238,6 +242,7 @@ class ManageItemsDialog(QDialog):
             label = f"{item}  ({count} tx)" if count else item
             list_item = QListWidgetItem(label)
             list_item.setData(256, item)
+            list_item.setToolTip(label)
             self.list_widget.addItem(list_item)
         if self.list_widget.count():
             self.list_widget.setCurrentRow(0)
@@ -333,9 +338,6 @@ class SettingsDialog(QDialog):
         form.setSpacing(10)
 
         section_style = "font-weight: bold; color: #cccccc; font-size: 12px;"
-        savings_section = QLabel("Savings goal")
-        savings_section.setStyleSheet(section_style)
-        form.addRow(savings_section)
 
         self.goal_spin = QDoubleSpinBox()
         self.goal_spin.setRange(1.0, 1_000_000_000.0)

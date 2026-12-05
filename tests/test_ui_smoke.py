@@ -78,6 +78,8 @@ def test_finance_app_smoke(tmp_path, monkeypatch) -> None:
         window._switch_page(0)
         assert window.recent_table.rowCount() == 1
         assert "No transactions yet" in window.recent_table.item(0, 0).text()
+        assert window.accounts_table.rowCount() == 1
+        assert "No account activity" in window.accounts_table.item(0, 0).text()
 
         # Ensure charts render with multi-month data without raising
         window.df = pd.DataFrame(

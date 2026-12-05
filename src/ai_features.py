@@ -417,11 +417,13 @@ def analyze_spending(df: pd.DataFrame) -> str:
     savings = total_in - total_out
     savings_rate = (savings / total_in * 100.0) if total_in > 0 else 0.0
 
-    lines = ["[Offline Financial Insights]\n"]
-    lines.append(
-        f"• Net Cash Flow: Income ${total_in:,.2f} vs Expenses ${total_out:,.2f} "
-        f"-> Net {'+' if savings >= 0 else '-'}${abs(savings):,.2f} ({savings_rate:.1f}% savings rate)."
-    )
+    lines = [
+        (
+            f"• Net Cash Flow: Income ${total_in:,.2f} vs Expenses ${total_out:,.2f} "
+            f"-> Net {'+' if savings >= 0 else '-'}${abs(savings):,.2f} "
+            f"({savings_rate:.1f}% savings rate)."
+        )
+    ]
 
     if not expenses.empty:
         by_cat = expenses.groupby("Category")["Amount"].sum().sort_values(ascending=False)

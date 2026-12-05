@@ -147,6 +147,7 @@ QPushButton {{
     border: none;
 }}
 QPushButton:hover {{ background: {BRAND_YELLOW_HOVER}; }}
+QPushButton:focus {{ border: 2px solid #ffffff; }}
 QPushButton:disabled {{ background: #2a2a2a; color: #666666; }}
 
 QPushButton[secondary="true"] {{
@@ -156,6 +157,10 @@ QPushButton[secondary="true"] {{
     font-weight: normal;
 }}
 QPushButton[secondary="true"]:hover {{ background: #2c2c2c; color: #ffffff; }}
+QPushButton[secondary="true"]:focus,
+QPushButton[danger="true"]:focus {{
+    border: 2px solid #ffffff;
+}}
 
 QPushButton[danger="true"] {{
     background: #3a1d24;
@@ -178,6 +183,10 @@ QPushButton[report="true"] {{
 QPushButton[report="true"]:hover {{
     background: #242424;
     border-color: {BRAND_YELLOW};
+    border-left: 3px solid {BRAND_YELLOW};
+}}
+QPushButton[report="true"]:focus {{
+    border: 1px solid #ffffff;
     border-left: 3px solid {BRAND_YELLOW};
 }}
 
@@ -219,6 +228,10 @@ QTableWidget, QListWidget {{
 }}
 QTableWidget::item {{
     padding: 6px;
+}}
+QTableWidget::item:selected {{
+    background: #2a2a2a;
+    color: #ffffff;
 }}
 QListWidget::item {{
     padding: 5px 6px;
@@ -333,6 +346,7 @@ class FinanceApp(QWidget):
         self.refresh_all()
         self._refresh_ai_status_ui()
         QTimer.singleShot(0, self.check_for_updates_async)
+        QTimer.singleShot(0, self.amount_input.setFocus)
 
     # Convenience properties keeping compatibility with existing tests/references
     @property
@@ -511,6 +525,15 @@ class FinanceApp(QWidget):
                 border-radius: 6px;
             }}
             QPushButton:hover {{ background: #202020; color: #ffffff; }}
+            QPushButton:focus {{
+                background: #202020;
+                color: #ffffff;
+                border: 1px solid #4a4a4a;
+            }}
+            QPushButton:checked:focus {{
+                border: none;
+                border-left: 3px solid {BRAND_YELLOW};
+            }}
             QPushButton:checked {{
                 background: #242114;
                 color: {BRAND_YELLOW};
@@ -616,6 +639,20 @@ class FinanceApp(QWidget):
         for i, btn in enumerate(self.nav_buttons):
             btn.setChecked(i == index)
 
+        # Keyboard shortcuts can leave focus on a control from the page we just
+        # left. Recover it so tabbing continues from the new page.
+        focused = QApplication.focusWidget()
+        if focused is None or not focused.isVisible():
+            targets = {
+                0: self.amount_input,
+                1: self.search_input,
+                2: self.budget_month_combo,
+                3: self.chat_input,
+            }
+            target = targets.get(index)
+            if target is not None:
+                target.setFocus()
+
     # ---------------- Page 0: Overview ----------------
 
     def _create_overview_page(self) -> QWidget:
@@ -702,7 +739,7 @@ class FinanceApp(QWidget):
         right_panel.setMinimumWidth(380)
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(10, 0, 0, 0)
-        right_layout.setSpacing(8)
+        right_layout.setSpacing(7)
 
         acc_title = QLabel("Account Summary")
         acc_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #cccccc;")
@@ -718,14 +755,15 @@ class FinanceApp(QWidget):
         self.accounts_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.accounts_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.accounts_table.verticalHeader().setVisible(False)
+        self.accounts_table.verticalHeader().setDefaultSectionSize(28)
         self.accounts_table.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
         self.accounts_table.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        self.accounts_table.setMinimumHeight(120)
-        self.accounts_table.setMaximumHeight(140)
+        self.accounts_table.setMinimumHeight(128)
+        self.accounts_table.setMaximumHeight(128)
         right_layout.addWidget(self.accounts_table)
 
         recent_header = QHBoxLayout()
@@ -748,9 +786,9 @@ class FinanceApp(QWidget):
         )
         recent_header = self.recent_table.horizontalHeader()
         recent_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.recent_table.setColumnWidth(0, 75)
-        self.recent_table.setColumnWidth(1, 105)
-        self.recent_table.setColumnWidth(2, 90)
+        self.recent_table.setColumnWidth(0, 65)
+        self.recent_table.setColumnWidth(1, 85)
+        self.recent_table.setColumnWidth(2, 75)
         self.recent_table.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
@@ -758,7 +796,7 @@ class FinanceApp(QWidget):
         self.recent_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.recent_table.verticalHeader().setVisible(False)
         self.recent_table.verticalHeader().setDefaultSectionSize(26)
-        self.recent_table.setMinimumHeight(90)
+        self.recent_table.setMinimumHeight(96)
         right_layout.addWidget(self.recent_table, stretch=1)
 
         splitter.addWidget(right_panel)
@@ -814,6 +852,7 @@ class FinanceApp(QWidget):
         self.date_input.setCalendarPopup(True)
         self.date_input.setDisplayFormat("yyyy-MM-dd")
         self.date_input.setDate(QDate.currentDate())
+        self.date_input.setMinimumWidth(118)
 
         self.type_input = QComboBox()
         self.type_input.addItems(list(TRANSACTION_TYPES))
@@ -846,7 +885,6 @@ class FinanceApp(QWidget):
         layout.addWidget(QLabel("Description"), 1, 4)
         layout.addWidget(self.desc_input, 1, 5)
 
-        btn_row = QHBoxLayout()
         self.ai_category_btn = QPushButton(" Auto-Categorize")
         self.ai_category_btn.setIcon(qta.icon("fa5s.magic", color="#000"))
         self.ai_category_btn.setStyleSheet(
@@ -858,10 +896,16 @@ class FinanceApp(QWidget):
         add_btn.setIcon(qta.icon("fa5s.plus-circle", color="#000"))
         add_btn.clicked.connect(self.add_transaction)
 
-        btn_row.addStretch()
-        btn_row.addWidget(self.ai_category_btn)
-        btn_row.addWidget(add_btn)
-        layout.addLayout(btn_row, 2, 0, 1, 6)
+        # Keep the primary actions beside the fields so the form stays compact
+        # enough to leave room for the dashboard tables at the minimum height.
+        btn_column = QVBoxLayout()
+        btn_column.setSpacing(6)
+        btn_column.addWidget(self.ai_category_btn)
+        btn_column.addWidget(add_btn)
+        layout.addLayout(btn_column, 0, 6, 2, 1)
+        layout.setColumnStretch(1, 1)
+        layout.setColumnStretch(3, 1)
+        layout.setColumnStretch(5, 2)
         return frame
 
     # ---------------- Page 1: Transactions ----------------
@@ -1556,6 +1600,15 @@ class FinanceApp(QWidget):
 
     def _update_accounts_summary(self, scoped_df: pd.DataFrame) -> None:
         rows = compute_account_balances(scoped_df)
+        self.accounts_table.clearSpans()
+        if not rows:
+            self.accounts_table.setRowCount(1)
+            empty_item = QTableWidgetItem("No account activity yet")
+            empty_item.setForeground(QColor("#777777"))
+            empty_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.accounts_table.setItem(0, 0, empty_item)
+            self.accounts_table.setSpan(0, 0, 1, 4)
+            return
         self.accounts_table.setRowCount(len(rows))
         for r, item in enumerate(rows):
             self.accounts_table.setItem(r, 0, QTableWidgetItem(item["account"]))
