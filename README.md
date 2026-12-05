@@ -11,7 +11,7 @@ Track income, expenses, savings goals, accounts, and monthly category budgets ac
 - **Overview Dashboard**: KPI summary cards (Income, Expenses, Net Savings, Savings Rate), period filter, editable savings goal progress bar, account balances summary, recent transactions, monthly cash flow chart, and expense donut breakdown.
 - **Transaction Workspace**: Add, edit, multi-select delete, undo changes, sort numerically/by date, and filter live by search text, type, category, account, or date range.
 - **CSV Import & Export**: Import one or multiple CSV files with automatic validation and duplicate detection, or export your transactions and charts (`PNG`).
-- **Budgets**: View and edit monthly category budget limits with utilization progress bars and a Budget vs. Actual chart.
+- **Per-Month Budgets**: Set default category limits, customize any month independently, and compare utilization with progress bars and a Budget vs. Actual chart.
 - **AI Hub & Offline Analytics**: Financial insights, budget advisor, statistical outlier & duplicate-charge detector, auto-categorization, and persistent conversational assistant — works offline out of the box or with OpenAI-compatible APIs.
 - **Persistent Settings**: Categories, accounts (including renaming across existing transactions), category budgets, savings goal, and AI settings are saved automatically.
 

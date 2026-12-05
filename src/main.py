@@ -69,6 +69,7 @@ from models import (
     TRANSACTION_TYPES,
     AppSettings,
     available_months,
+    budget_limits_for_month,
     compute_account_balances,
     compute_budget_progress,
     compute_totals,
@@ -82,6 +83,7 @@ from models import (
     merge_transactions,
     normalize_dataframe,
     save_settings,
+    slice_by_month,
 )
 
 plt.style.use("dark_background")
@@ -122,7 +124,7 @@ class AiFeatures(Protocol):
 
 ai_features: AiFeatures | None = _ai_features
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 UPDATE_URL = "https://raw.githubusercontent.com/XcharizardY/FinanceTracker/main/data/version.json"
 UPDATE_TIMEOUT_SEC = 5
 
@@ -1120,14 +1122,39 @@ class FinanceApp(QWidget):
         top_row.addWidget(title)
         top_row.addStretch()
 
-        top_row.addWidget(QLabel("Month:"))
+        top_row.addWidget(QLabel("Budget month:"))
         self.budget_month_combo = QComboBox()
         self.budget_month_combo.addItem("All Time")
+        self.budget_month_combo.setToolTip(
+            "Budgets are saved per month. Months without custom limits use your defaults."
+        )
         self.budget_month_combo.currentTextChanged.connect(self.update_budgets_view)
         top_row.addWidget(self.budget_month_combo)
 
-        set_budget_btn = QPushButton(" Set Budget Limit")
+        self.budget_scope_badge = QLabel("Defaults")
+        self.budget_scope_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.budget_scope_badge.setMinimumWidth(72)
+        self.budget_scope_badge.setStyleSheet(
+            "color: #888888; font-size: 11px; font-weight: bold; "
+            "padding: 3px 8px; border: 1px solid #333333; border-radius: 9px;"
+        )
+        top_row.addWidget(self.budget_scope_badge)
+
+        self.reset_budget_btn = QPushButton(" Use Defaults")
+        self.reset_budget_btn.setProperty("secondary", "true")
+        self.reset_budget_btn.setIcon(qta.icon("fa5s.undo", color="#ddd"))
+        self.reset_budget_btn.setToolTip(
+            "Remove this month's custom limits and use your default budgets."
+        )
+        self.reset_budget_btn.clicked.connect(self.reset_month_budgets)
+        self.reset_budget_btn.setVisible(False)
+        top_row.addWidget(self.reset_budget_btn)
+
+        set_budget_btn = QPushButton(" Edit Limit")
         set_budget_btn.setIcon(qta.icon("fa5s.edit", color="#000"))
+        set_budget_btn.setToolTip(
+            "Set the selected category's limit for the chosen month."
+        )
         set_budget_btn.clicked.connect(self.edit_selected_budget)
         top_row.addWidget(set_budget_btn)
         layout.addLayout(top_row)
@@ -1212,7 +1239,9 @@ class FinanceApp(QWidget):
         self.ai_budget_btn = QPushButton(" Budget Advisor")
         self.ai_budget_btn.setIcon(qta.icon("fa5s.chart-line", color=BRAND_YELLOW))
         self.ai_budget_btn.setProperty("report", "true")
-        self.ai_budget_btn.setToolTip("Review budget usage and get category suggestions.")
+        self.ai_budget_btn.setToolTip(
+            "Review the selected month (or latest month with data) and get category suggestions."
+        )
         self.ai_budget_btn.clicked.connect(self.run_ai_budget_advisor)
 
         self.ai_fraud_btn = QPushButton(" Fraud and Anomaly Check")
@@ -1528,11 +1557,14 @@ class FinanceApp(QWidget):
     def _refresh_period_selectors(self) -> None:
         months = available_months(self.df)
         self._sync_combo(self.overview_period_combo, ["All Time", *months])
-        # Budget limits are monthly, so comparing all-time spend against them is
-        # misleading. Default to the newest month and keep "All Time" only when
-        # there is no dated data to choose from.
-        budget_items = months if months else ["All Time"]
-        self._sync_combo(self.budget_month_combo, budget_items)
+        # Budgets are monthly: include the current calendar month so a budget
+        # can be prepared before the first transaction arrives, plus any month
+        # with saved custom limits. Comparing all-time spend against a monthly
+        # limit would be misleading, so "All Time" is not offered here.
+        budget_months = set(months)
+        budget_months.update(self.settings.monthly_budgets)
+        budget_months.add(QDate.currentDate().toString("yyyy-MM"))
+        self._sync_combo(self.budget_month_combo, sorted(budget_months, reverse=True))
 
     def _refresh_overview_metrics(self) -> None:
         period = self.overview_period_combo.currentText()
@@ -1760,7 +1792,9 @@ class FinanceApp(QWidget):
     def update_budgets_view(self) -> None:
         """Render the budgets table and chart for the selected period."""
         month = self.budget_month_combo.currentText()
-        rows = compute_budget_progress(self.df, self.budgets, month=month)
+        limits = budget_limits_for_month(self.settings, month)
+        rows = compute_budget_progress(self.df, limits, month=month)
+        self._update_budget_scope(month)
         self.budget_table.setRowCount(len(rows))
         for r, item in enumerate(rows):
             cat_item = QTableWidgetItem(item["category"])
@@ -1813,8 +1847,32 @@ class FinanceApp(QWidget):
         render_budget_chart(self.budget_canvas.figure, rows)
         self.budget_canvas.draw()
 
+    def _update_budget_scope(self, month: str) -> None:
+        """Show whether the selected month uses defaults or custom limits."""
+        custom = month != "All Time" and month in self.settings.monthly_budgets
+        if custom:
+            self.budget_scope_badge.setText("Custom")
+            self.budget_scope_badge.setStyleSheet(
+                f"color: {BRAND_YELLOW}; font-size: 11px; font-weight: bold; "
+                f"padding: 3px 8px; border: 1px solid {BRAND_YELLOW}; "
+                "border-radius: 9px;"
+            )
+            self.budget_scope_badge.setToolTip(
+                f"Using custom limits for {month}. New months start from your defaults."
+            )
+        else:
+            self.budget_scope_badge.setText("Defaults")
+            self.budget_scope_badge.setStyleSheet(
+                "color: #888888; font-size: 11px; font-weight: bold; "
+                "padding: 3px 8px; border: 1px solid #333333; border-radius: 9px;"
+            )
+            self.budget_scope_badge.setToolTip(
+                "Using your default limits. Editing a limit customizes only this month."
+            )
+        self.reset_budget_btn.setVisible(custom)
+
     def edit_selected_budget(self) -> None:
-        """Set or update the monthly budget limit for a category."""
+        """Set or update the budget limit for a category in the selected month."""
         row = self.budget_table.currentRow()
         if row >= 0 and self.budget_table.item(row, 0) is not None:
             category = self.budget_table.item(row, 0).text()
@@ -1825,24 +1883,53 @@ class FinanceApp(QWidget):
             if not ok or not category:
                 return
 
-        current_limit = float(self.budgets.get(category, 300.0))
+        month = self.budget_month_combo.currentText()
+        limits = budget_limits_for_month(self.settings, month)
+        current_limit = float(limits.get(category, 300.0))
+        scope = f"for {month}" if month != "All Time" else "(default)"
         value, ok = QInputDialog.getDouble(
             self,
             f"Budget for {category}",
-            "Monthly budget limit ($0 removes budget):",
+            f"Monthly limit {scope} ($0 removes budget):",
             current_limit,
             0.0,
             1_000_000.0,
             2,
         )
-        if ok:
+        if not ok:
+            return
+
+        if month != "All Time":
+            # Seed the month from its effective limits so a single edit keeps
+            # every other category at the value the user was just looking at.
+            month_limits = dict(limits)
             if value <= 0:
-                self.budgets.pop(category, None)
+                month_limits.pop(category, None)
             else:
-                self.budgets[category] = value
-            self._persist_settings()
-            self.update_budgets_view()
-            self.status_bar.showMessage(f"Updated budget for {category}.", 3500)
+                month_limits[category] = value
+            self.settings.monthly_budgets[month] = month_limits
+            scope_label = month
+        else:
+            if value <= 0:
+                self.settings.budgets.pop(category, None)
+            else:
+                self.settings.budgets[category] = value
+            scope_label = "default"
+        self._persist_settings()
+        self.update_budgets_view()
+        self.status_bar.showMessage(
+            f"Updated {category} budget ({scope_label}).", 3500
+        )
+
+    def reset_month_budgets(self) -> None:
+        """Remove custom limits for the selected month and restore defaults."""
+        month = self.budget_month_combo.currentText()
+        if month == "All Time" or month not in self.settings.monthly_budgets:
+            return
+        del self.settings.monthly_budgets[month]
+        self._persist_settings()
+        self.update_budgets_view()
+        self.status_bar.showMessage(f"Restored default budgets for {month}.", 3500)
 
     def export_chart(self) -> None:
         """Save the active chart canvas as a PNG image."""
@@ -1962,12 +2049,22 @@ class FinanceApp(QWidget):
         """Request budget advice and render in the AI Hub report panel."""
         if not self._check_ai_ready() or ai_features is None:
             return
-        df = self.df.copy()
-        budgets = dict(self.budgets)
+        month = self.budget_month_combo.currentText()
+        scoped = slice_by_month(self.df, month)
+        if scoped.empty or not scoped["Type"].eq("Expense").any():
+            # Early in a new month the selected month may have no expenses yet;
+            # fall back to the most recent month that does.
+            expense_months = available_months(self.df.loc[self.df["Type"] == "Expense"])
+            if expense_months:
+                month = expense_months[0]
+                scoped = slice_by_month(self.df, month)
+        budgets = budget_limits_for_month(self.settings, month)
         self._run_ai_task(
-            lambda: ai_features.budget_advice(df, budgets),
+            lambda: ai_features.budget_advice(scoped, budgets),
             lambda res: self._display_ai_report("Budget Advisor", res),
-            "Evaluating budgets...",
+            f"Evaluating budgets for {month}..."
+            if month != "All Time"
+            else "Evaluating budgets...",
         )
 
     def run_ai_fraud_check(self) -> None:
@@ -2065,19 +2162,26 @@ class FinanceApp(QWidget):
             min_items=1,
         )
         if dlg.exec():
+            budget_maps = [
+                self.settings.budgets,
+                *self.settings.monthly_budgets.values(),
+            ]
             if dlg.renames and not self.df.empty:
                 self._push_undo()
                 self.df["Category"] = self.df["Category"].replace(dlg.renames)
                 for old_name, new_name in dlg.renames.items():
-                    if old_name in self.budgets:
-                        self.budgets[new_name] = self.budgets.pop(old_name)
+                    for limits in budget_maps:
+                        if old_name in limits:
+                            limits[new_name] = limits.pop(old_name)
                 self._mark_dirty()
             self.categories = dlg.get_items()
-            for cat in list(self.budgets.keys()):
-                if cat not in self.categories and cat not in set(
-                    self.df["Category"].dropna().astype(str) if not self.df.empty else []
-                ):
-                    self.budgets.pop(cat, None)
+            data_categories = set(
+                self.df["Category"].dropna().astype(str) if not self.df.empty else []
+            )
+            for limits in budget_maps:
+                for cat in list(limits.keys()):
+                    if cat not in self.categories and cat not in data_categories:
+                        limits.pop(cat, None)
             self._persist_settings()
             self.refresh_all()
 

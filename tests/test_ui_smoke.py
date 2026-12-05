@@ -12,6 +12,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import pandas as pd
+from PyQt6.QtCore import QDate
 from PyQt6.QtWidgets import QApplication
 
 import main as app_module
@@ -92,7 +93,49 @@ def test_finance_app_smoke(tmp_path, monkeypatch) -> None:
         window.refresh_all()
         assert window.table.rowCount() == 3
         assert window.budget_table.rowCount() >= 2
-        # Monthly limits should not default to an all-time comparison.
-        assert window.budget_month_combo.currentText() == "2026-03"
+        # The budget page opens on the current calendar month, never "All Time",
+        # while still offering months that contain transactions.
+        current_budget_month = window.budget_month_combo.currentText()
+        expected_budget_month = max(
+            QDate.currentDate().toString("yyyy-MM"), "2026-03"
+        )
+        assert current_budget_month == expected_budget_month
+        assert window.budget_month_combo.findText("2026-03") >= 0
+
+        # Per-month budgets: editing the current month leaves the defaults and
+        # other months untouched, and reset restores the defaults.
+        window._switch_page(2)
+        window.budget_month_combo.setCurrentText(current_budget_month)
+        window.update_budgets_view()
+        for row in range(window.budget_table.rowCount()):
+            if window.budget_table.item(row, 0).text() == "Bills":
+                window.budget_table.selectRow(row)
+                break
+        monkeypatch.setattr(
+            app_module.QInputDialog,
+            "getDouble",
+            lambda *args, **kwargs: (250.0, True),
+        )
+        window.edit_selected_budget()
+        assert window.settings.budgets["Bills"] == 1000.0
+        assert (
+            window.settings.monthly_budgets[current_budget_month]["Bills"] == 250.0
+        )
+        assert (
+            window.settings.monthly_budgets[current_budget_month]["Food"] == 500.0
+        )
+        assert window.budget_scope_badge.text() == "Custom"
+        assert not window.reset_budget_btn.isHidden()
+
+        window.budget_month_combo.setCurrentText("2026-02")
+        window.update_budgets_view()
+        assert "2026-02" not in window.settings.monthly_budgets
+        assert window.budget_scope_badge.text() == "Defaults"
+
+        window.budget_month_combo.setCurrentText(current_budget_month)
+        window.update_budgets_view()
+        window.reset_month_budgets()
+        assert current_budget_month not in window.settings.monthly_budgets
+        assert window.budget_scope_badge.text() == "Defaults"
     finally:
         window.close()

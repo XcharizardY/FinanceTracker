@@ -48,11 +48,17 @@ DEFAULT_SAVINGS_GOAL = 5000.0
 
 @dataclass
 class AppSettings:
-    """User-configurable categories, accounts, budgets, and savings goal."""
+    """User-configurable categories, accounts, budgets, and savings goal.
+
+    ``budgets`` holds the default monthly limits. ``monthly_budgets`` stores
+    full per-month snapshots keyed by ``YYYY-MM``; months without an entry use
+    the defaults.
+    """
 
     categories: list[str] = field(default_factory=lambda: list(DEFAULT_CATEGORIES))
     accounts: list[str] = field(default_factory=lambda: list(DEFAULT_ACCOUNTS))
     budgets: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_BUDGETS))
+    monthly_budgets: dict[str, dict[str, float]] = field(default_factory=dict)
     savings_goal: float = DEFAULT_SAVINGS_GOAL
 
 
@@ -360,6 +366,19 @@ def compute_budget_progress(
     return rows
 
 
+def budget_limits_for_month(settings: AppSettings, month: str | None) -> dict[str, float]:
+    """Return the effective category limits for a ``YYYY-MM`` month.
+
+    A month with a saved snapshot uses exactly those limits. Otherwise the
+    default monthly limits apply, so new months start from the user's defaults.
+    """
+    if month and month != "All Time":
+        custom = settings.monthly_budgets.get(month)
+        if custom is not None:
+            return dict(custom)
+    return dict(settings.budgets)
+
+
 def compute_account_balances(df: pd.DataFrame) -> list[dict[str, Any]]:
     """Return per-account income, expense, net balance, and transaction count."""
     if df.empty:
@@ -397,6 +416,29 @@ def _clean_names(values: Any, fallback: list[str]) -> list[str]:
     return cleaned or list(fallback)
 
 
+def _clean_budgets(raw: Any) -> dict[str, float]:
+    """Sanitize a category-to-limit mapping from persisted settings."""
+    budgets: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            name = str(key).strip()
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                continue
+            if name and math.isfinite(num) and num >= 0:
+                budgets[name] = num
+    return budgets
+
+
+def _is_month_key(value: str) -> bool:
+    """Return True for a valid ``YYYY-MM`` period key."""
+    if len(value) != 7 or value[4] != "-":
+        return False
+    year, month = value[:4], value[5:]
+    return year.isdigit() and month.isdigit() and 1 <= int(month) <= 12
+
+
 def load_settings(path: str = SETTINGS_PATH) -> AppSettings:
     """Load persisted settings, falling back to defaults if missing or corrupt."""
     defaults = AppSettings()
@@ -413,19 +455,18 @@ def load_settings(path: str = SETTINGS_PATH) -> AppSettings:
     categories = _clean_names(raw.get("categories", defaults.categories), defaults.categories)
     accounts = _clean_names(raw.get("accounts", defaults.accounts), defaults.accounts)
 
-    raw_budgets = raw.get("budgets", defaults.budgets)
-    budgets: dict[str, float] = {}
-    if isinstance(raw_budgets, dict):
-        for key, val in raw_budgets.items():
-            name = str(key).strip()
-            try:
-                num = float(val)
-            except (TypeError, ValueError):
-                continue
-            if name and math.isfinite(num) and num >= 0:
-                budgets[name] = num
+    budgets = _clean_budgets(raw.get("budgets", defaults.budgets))
     if not budgets:
         budgets = dict(defaults.budgets)
+
+    monthly_budgets: dict[str, dict[str, float]] = {}
+    raw_monthly = raw.get("monthly_budgets", {})
+    if isinstance(raw_monthly, dict):
+        for key, value in raw_monthly.items():
+            month = str(key).strip()
+            if not _is_month_key(month) or not isinstance(value, dict):
+                continue
+            monthly_budgets[month] = _clean_budgets(value)
 
     try:
         goal = float(raw.get("savings_goal", defaults.savings_goal))
@@ -438,6 +479,7 @@ def load_settings(path: str = SETTINGS_PATH) -> AppSettings:
         categories=categories,
         accounts=accounts,
         budgets=budgets,
+        monthly_budgets=monthly_budgets,
         savings_goal=goal,
     )
 
@@ -451,6 +493,7 @@ def save_settings(settings: AppSettings, path: str = SETTINGS_PATH) -> None:
         "categories": settings.categories,
         "accounts": settings.accounts,
         "budgets": settings.budgets,
+        "monthly_budgets": settings.monthly_budgets,
         "savings_goal": settings.savings_goal,
     }
     temp_path = f"{path}.tmp"

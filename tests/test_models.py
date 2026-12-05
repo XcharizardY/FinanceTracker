@@ -15,6 +15,7 @@ if SRC_DIR not in sys.path:
 from models import (
     AppSettings,
     available_months,
+    budget_limits_for_month,
     compute_account_balances,
     compute_budget_progress,
     compute_totals,
@@ -165,12 +166,34 @@ def test_compute_budget_progress_and_account_balances() -> None:
     assert accounts["Card"]["net"] == -800.0
 
 
+def test_budget_limits_for_month_uses_custom_snapshot() -> None:
+    settings = AppSettings(
+        budgets={"Food": 500.0, "Bills": 1000.0},
+        monthly_budgets={"2026-01": {"Food": 650.0}},
+    )
+
+    january = budget_limits_for_month(settings, "2026-01")
+    assert january == {"Food": 650.0}
+    january["Food"] = 1.0
+    assert settings.monthly_budgets["2026-01"]["Food"] == 650.0
+
+    assert budget_limits_for_month(settings, "2026-02") == {
+        "Food": 500.0,
+        "Bills": 1000.0,
+    }
+    assert budget_limits_for_month(settings, "All Time") == {
+        "Food": 500.0,
+        "Bills": 1000.0,
+    }
+
+
 def test_settings_round_trip(tmp_path) -> None:
     settings_file = tmp_path / "settings.json"
     cfg = AppSettings(
         categories=["Salary", "Food"],
         accounts=["Cash", "Bank"],
         budgets={"Food": 450.0},
+        monthly_budgets={"2026-01": {"Food": 450.0, "Bills": 900.0}},
         savings_goal=12000.0,
     )
     save_settings(cfg, path=str(settings_file))
@@ -178,7 +201,18 @@ def test_settings_round_trip(tmp_path) -> None:
     assert loaded.categories == ["Salary", "Food"]
     assert loaded.accounts == ["Cash", "Bank"]
     assert loaded.budgets == {"Food": 450.0}
+    assert loaded.monthly_budgets == {
+        "2026-01": {"Food": 450.0, "Bills": 900.0}
+    }
     assert loaded.savings_goal == 12000.0
+
+
+def test_load_settings_keeps_legacy_budgets_as_defaults(tmp_path) -> None:
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text('{"budgets": {"Food": 450.0}}', encoding="utf-8")
+    loaded = load_settings(path=str(settings_file))
+    assert loaded.budgets == {"Food": 450.0}
+    assert loaded.monthly_budgets == {}
 
 
 def test_load_settings_sanitizes_malformed_values(tmp_path) -> None:
@@ -189,6 +223,12 @@ def test_load_settings_sanitizes_malformed_values(tmp_path) -> None:
           "categories": [" Food ", "", "Food", 42],
           "accounts": "not-a-list",
           "budgets": {"Food": "abc", "Bills": 120, "Broken": -5},
+          "monthly_budgets": {
+            "2026-01": {"Food": "abc", "Bills": 250, "Broken": -5},
+            "bad": {"Food": 1},
+            "2026-13": {"Food": 1},
+            "2026-02": "not-a-map"
+          },
           "savings_goal": "not-a-number"
         }
         """,
@@ -198,4 +238,5 @@ def test_load_settings_sanitizes_malformed_values(tmp_path) -> None:
     assert loaded.categories == ["Food", "42"]
     assert loaded.accounts == ["Cash", "Bank", "Card"]
     assert loaded.budgets == {"Bills": 120.0}
+    assert loaded.monthly_budgets == {"2026-01": {"Bills": 250.0}}
     assert loaded.savings_goal == 5000.0
