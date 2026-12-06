@@ -24,11 +24,18 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from models import DEFAULT_CATEGORY, TRANSACTION_TYPES
+from models import (
+    DEFAULT_CATEGORY,
+    TRANSACTION_TYPES,
+    TRANSFER_CATEGORY,
+    format_currency,
+)
+from theme import BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY
 
 
 def _style_dialog_buttons(buttons: QDialogButtonBox) -> None:
@@ -53,13 +60,16 @@ class TransactionDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Edit Transaction" if initial else "Add Transaction")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(470)
         self._categories = list(categories)
+        self._accounts = list(accounts)
         self._suggest_fn = suggest_fn
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(12)
 
         self.date_input = QDateEdit()
         self.date_input.setCalendarPopup(True)
@@ -71,8 +81,16 @@ class TransactionDialog(QDialog):
         self.category_input = QComboBox()
         self.category_input.addItems(self._categories)
 
+        self.to_account_input = QComboBox()
+        self.to_account_input.addItems(self._accounts)
+
+        self.category_label = QLabel("Category:")
+        self.category_field = QStackedWidget()
+        self.category_field.addWidget(self.category_input)
+        self.category_field.addWidget(self.to_account_input)
+
         self.account_input = QComboBox()
-        self.account_input.addItems(accounts)
+        self.account_input.addItems(self._accounts)
 
         self.amount_input = QLineEdit()
         self.amount_input.setPlaceholderText("0.00")
@@ -82,18 +100,17 @@ class TransactionDialog(QDialog):
 
         desc_row = QHBoxLayout()
         desc_row.addWidget(self.desc_input, stretch=1)
+        self.suggest_btn: QPushButton | None = None
         if suggest_fn is not None:
-            suggest_btn = QPushButton(" Auto")
-            suggest_btn.setIcon(qta.icon("fa5s.magic", color="#000"))
-            suggest_btn.setStyleSheet(
-                "background: #b388ff; color: #000; font-weight: bold; padding: 6px 10px;"
-            )
-            suggest_btn.clicked.connect(self._apply_suggestion)
-            desc_row.addWidget(suggest_btn)
+            self.suggest_btn = QPushButton(" Auto")
+            self.suggest_btn.setProperty("aiAccent", "true")
+            self.suggest_btn.setIcon(qta.icon("fa5s.magic", color="#DDD6FE"))
+            self.suggest_btn.clicked.connect(self._apply_suggestion)
+            desc_row.addWidget(self.suggest_btn)
 
         form.addRow("Date:", self.date_input)
         form.addRow("Type:", self.type_input)
-        form.addRow("Category:", self.category_input)
+        form.addRow(self.category_label, self.category_field)
         form.addRow("Account:", self.account_input)
         form.addRow("Amount ($):", self.amount_input)
         form.addRow("Description:", desc_row)
@@ -107,21 +124,31 @@ class TransactionDialog(QDialog):
         _style_dialog_buttons(buttons)
         layout.addWidget(buttons)
 
+        self.type_input.currentTextChanged.connect(self._on_type_changed)
+        self.account_input.currentTextChanged.connect(self._ensure_distinct_accounts)
+
         if initial:
             dt = pd.to_datetime(initial.get("Date"), errors="coerce")
             if pd.notna(dt):
                 self.date_input.setDate(QDate(dt.year, dt.month, dt.day))
             else:
                 self.date_input.setDate(QDate.currentDate())
-            self._select_combo(self.type_input, str(initial.get("Type", "Expense")))
-            self._select_combo(self.category_input, str(initial.get("Category", DEFAULT_CATEGORY)))
             self._select_combo(self.account_input, str(initial.get("Account", "")))
+            self._select_combo(self.type_input, str(initial.get("Type", "Expense")))
+            self._select_combo(
+                self.category_input, str(initial.get("Category", DEFAULT_CATEGORY))
+            )
+            self._select_combo(
+                self.to_account_input, str(initial.get("Transfer To", ""))
+            )
             amt = initial.get("Amount")
             if amt is not None:
                 self.amount_input.setText(f"{float(amt):.2f}")
             self.desc_input.setText(str(initial.get("Description", "")))
         else:
             self.date_input.setDate(QDate.currentDate())
+
+        self._on_type_changed()
 
     @staticmethod
     def _select_combo(combo: QComboBox, value: str) -> None:
@@ -132,8 +159,31 @@ class TransactionDialog(QDialog):
             combo.addItem(value.strip())
             combo.setCurrentText(value.strip())
 
+    def _on_type_changed(self) -> None:
+        """Swap the category field for a destination account on transfers."""
+        is_transfer = self.type_input.currentText() == TRANSFER_CATEGORY
+        self.category_field.setCurrentWidget(
+            self.to_account_input if is_transfer else self.category_input
+        )
+        self.category_label.setText("To account:" if is_transfer else "Category:")
+        if self.suggest_btn is not None:
+            self.suggest_btn.setVisible(not is_transfer)
+        if is_transfer:
+            self._ensure_distinct_accounts()
+
+    def _ensure_distinct_accounts(self) -> None:
+        """Keep the destination away from the source when a transfer is selected."""
+        if self.type_input.currentText() != TRANSFER_CATEGORY:
+            return
+        if self.to_account_input.count() < 2:
+            return
+        if self.to_account_input.currentText() != self.account_input.currentText():
+            return
+        next_index = (self.account_input.currentIndex() + 1) % self.to_account_input.count()
+        self.to_account_input.setCurrentIndex(next_index)
+
     def _apply_suggestion(self) -> None:
-        if self._suggest_fn is None:
+        if self._suggest_fn is None or self.type_input.currentText() == TRANSFER_CATEGORY:
             return
         desc = self.desc_input.text().strip()
         if not desc:
@@ -151,15 +201,30 @@ class TransactionDialog(QDialog):
         except ValueError:
             QMessageBox.warning(self, "Invalid Amount", "Amount must be a positive number.")
             return
+        if self.type_input.currentText() == TRANSFER_CATEGORY:
+            destination = self.to_account_input.currentText().strip()
+            if (
+                not destination
+                or destination == self.account_input.currentText()
+                or self.to_account_input.count() < 2
+            ):
+                QMessageBox.warning(
+                    self,
+                    "Invalid Transfer",
+                    "Choose a destination account that differs from the source account.",
+                )
+                return
         self.accept()
 
     def get_transaction(self) -> dict[str, Any]:
         """Return the validated transaction dictionary."""
+        is_transfer = self.type_input.currentText() == TRANSFER_CATEGORY
         return {
             "Date": pd.Timestamp(self.date_input.date().toPyDate()),
             "Type": self.type_input.currentText(),
-            "Category": self.category_input.currentText(),
+            "Category": TRANSFER_CATEGORY if is_transfer else self.category_input.currentText(),
             "Account": self.account_input.currentText(),
+            "Transfer To": self.to_account_input.currentText() if is_transfer else "",
             "Amount": float(self.amount_input.text().strip()),
             "Description": self.desc_input.text().strip(),
         }
@@ -176,6 +241,7 @@ class ManageItemsDialog(QDialog):
         items: list[str],
         usage_counts: dict[str, int],
         min_items: int = 1,
+        reserved_names: list[str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -184,11 +250,17 @@ class ManageItemsDialog(QDialog):
         self._items = list(items)
         self._usage_counts = dict(usage_counts)
         self._min_items = min_items
+        self._reserved = {
+            name.strip().lower() for name in (reserved_names or []) if name.strip()
+        }
         self.renames: dict[str, str] = {}
 
         layout = QVBoxLayout(self)
-        hint = QLabel(f"Add, rename, or remove {noun.lower()}s. Renaming updates existing transactions.")
-        hint.setStyleSheet("color: #999; font-size: 12px;")
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        plural = "categories" if noun.lower() == "category" else f"{noun.lower()}s"
+        hint = QLabel(f"Add, rename, or remove {plural}. Renaming updates existing transactions.")
+        hint.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -259,6 +331,11 @@ class ManageItemsDialog(QDialog):
         name = self.new_input.text().strip()
         if not name:
             return
+        if name.lower() in self._reserved:
+            QMessageBox.information(
+                self, "Reserved Name", f"'{name}' is reserved by the application."
+            )
+            return
         if any(existing.lower() == name.lower() for existing in self._items):
             QMessageBox.information(self, "Already Exists", f"'{name}' already exists.")
             return
@@ -276,6 +353,11 @@ class ManageItemsDialog(QDialog):
         )
         new_name = new_name.strip()
         if not ok or not new_name or new_name == old_name:
+            return
+        if new_name.lower() in self._reserved:
+            QMessageBox.information(
+                self, "Reserved Name", f"'{new_name}' is reserved by the application."
+            )
             return
         if any(existing.lower() == new_name.lower() for existing in self._items):
             QMessageBox.warning(self, "Duplicate", f"'{new_name}' already exists.")
@@ -320,6 +402,74 @@ class ManageItemsDialog(QDialog):
         return list(self._items)
 
 
+class OpeningBalancesDialog(QDialog):
+    """Dialog for setting each account's starting balance."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        accounts: list[str],
+        balances: dict[str, float],
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Opening Balances")
+        self.setMinimumWidth(420)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
+        hint = QLabel(
+            "Set what each account held before your first recorded transaction. "
+            "Opening balances are not income and do not affect budgets."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(12)
+        self._inputs: dict[str, QDoubleSpinBox] = {}
+        for account in accounts:
+            spin = QDoubleSpinBox()
+            spin.setRange(-1_000_000_000.0, 1_000_000_000.0)
+            spin.setDecimals(2)
+            spin.setGroupSeparatorShown(True)
+            try:
+                initial = float(balances.get(account, 0.0))
+            except (TypeError, ValueError):
+                initial = 0.0
+            spin.setValue(initial)
+            spin.valueChanged.connect(self._update_total)
+            form.addRow(f"{account} ($):", spin)
+            self._inputs[account] = spin
+        layout.addLayout(form)
+
+        self.total_label = QLabel()
+        self.total_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.total_label.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 12.5px; font-weight: 600; "
+            f"padding-top: 6px; border-top: 1px solid {BORDER_SUBTLE};"
+        )
+        layout.addWidget(self.total_label)
+        self._update_total()
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        _style_dialog_buttons(buttons)
+        layout.addWidget(buttons)
+
+    def _update_total(self) -> None:
+        total = sum(spin.value() for spin in self._inputs.values())
+        self.total_label.setText(f"Total opening balance: {format_currency(total)}")
+
+    def values(self) -> dict[str, float]:
+        """Return the edited opening balance for every configured account."""
+        return {account: spin.value() for account, spin in self._inputs.items()}
+
+
 class SettingsDialog(QDialog):
     """Dialog for savings goal and AI configuration."""
 
@@ -334,10 +484,15 @@ class SettingsDialog(QDialog):
         self.setMinimumWidth(500)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(12)
 
-        section_style = "font-weight: bold; color: #cccccc; font-size: 12px;"
+        section_style = (
+            f"font-weight: 700; color: {TEXT_PRIMARY}; font-size: 12.5px; "
+            f"padding-top: 10px; border-top: 1px solid {BORDER_SUBTLE};"
+        )
 
         self.goal_spin = QDoubleSpinBox()
         self.goal_spin.setRange(1.0, 1_000_000_000.0)
@@ -377,11 +532,11 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
 
         hint = QLabel("Leave the API key empty to use the offline analytics engine.")
-        hint.setStyleSheet("color: #888; font-size: 11px;")
+        hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
         layout.addWidget(hint)
 
         note = QLabel("AI settings are saved to ai_config.json (ignored by git).")
-        note.setStyleSheet("color: #888; font-size: 11px;")
+        note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
         layout.addWidget(note)
 
         buttons = QDialogButtonBox(
