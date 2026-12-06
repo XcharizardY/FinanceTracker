@@ -1,4 +1,4 @@
-# Finance Tracker Pro
+# Finance Tracker
 
 A desktop personal finance application built with PyQt6, pandas, and matplotlib, with optional OpenAI-powered insights and a built-in offline analytics engine.
 
