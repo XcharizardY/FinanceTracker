@@ -35,7 +35,7 @@ def set_session_key(cipher_key: bytes | None) -> None:
 DEFAULT_MODEL = "gemini-3.6-flash"
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
-REQUEST_TIMEOUT_SEC = 15
+REQUEST_TIMEOUT_SEC = 45
 MAX_RETRIES = 0
 
 
@@ -495,6 +495,25 @@ def _generate_with_rest(
     return _extract_text(data).strip()
 
 
+def _is_transient_api_error(message: str) -> bool:
+    """Return True for retryable Gemini failures (quota, overload, timeout)."""
+    if re.search(r"\b(?:429|500|502|503|504)\b", message):
+        return True
+    return any(
+        marker in message
+        for marker in (
+            "quota",
+            "resource_exhausted",
+            "timeout",
+            "timed out",
+            "deadline",
+            "unavailable",
+            "overloaded",
+            "temporarily",
+        )
+    )
+
+
 def _call_chat_completion(
     messages: list[dict[str, str]],
 ) -> tuple[str | None, str | None]:
@@ -526,7 +545,7 @@ def _call_chat_completion(
     candidates = [primary_model] + [m for m in FALLBACK_MODELS if m != primary_model]
 
     last_error: Exception | None = None
-    quota_exhausted = False
+    last_was_quota = False
     for idx, model in enumerate(candidates):
         try:
             if client is not None:
@@ -540,21 +559,23 @@ def _call_chat_completion(
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             err_msg = str(exc).lower()
-            if (
+            is_quota = (
                 "429" in err_msg
                 or "quota" in err_msg
                 or "resource_exhausted" in err_msg
-            ):
-                quota_exhausted = True
+            )
+            last_was_quota = is_quota
+            if is_quota or _is_transient_api_error(err_msg):
                 if idx + 1 < len(candidates):
                     continue
-                return None, "API quota exceeded — switched to offline analytics."
+                break
             # Only retry fallback models if the error looks model-specific
             if idx == 0 and ("model" in err_msg or "404" in err_msg or "not_found" in err_msg):
+                last_was_quota = False
                 continue
             return None, f"API unavailable ({exc}) — using offline analytics."
 
-    if quota_exhausted:
+    if last_was_quota:
         return None, "API quota exceeded — switched to offline analytics."
     if last_error is not None:
         return None, f"API unavailable ({last_error}) — using offline analytics."
@@ -714,86 +735,175 @@ def suggest_category(description: str, categories: list[str]) -> str | None:
     return cat_by_lower.get("other", categories_clean[0])
 
 
-def analyze_spending(df: pd.DataFrame) -> str:
-    """Provide financial insights from transaction data."""
-    if df is None or df.empty:
-        return "No transaction data available for analysis."
-
-    summary = _summarize_for_prompt(df)
-    prompt = (
-        "You are a concise personal finance advisor. Analyze the summary below and "
-        "provide 4 clear, actionable insights with exact numbers:\n\n"
-        f"{summary}"
-    )
-    online_res, warning = _call_chat_completion([{"role": "user", "content": prompt}])
-    if online_res:
-        return online_res
-
+def _spending_facts(df: pd.DataFrame) -> list[str]:
+    """Build deterministic facts used to anchor AI insights."""
     work = _prepare_df(df)
     if work.empty:
-        return "No valid transaction records available for analysis."
+        return []
 
-    expenses = work[work["Type"] == "Expense"]
     income = work[work["Type"] == "Income"]
-
+    expenses = work[work["Type"] == "Expense"]
     total_in = float(income["Amount"].sum())
     total_out = float(expenses["Amount"].sum())
-    savings = total_in - total_out
-    savings_rate = (savings / total_in * 100.0) if total_in > 0 else 0.0
+    net = total_in - total_out
+    rate = (net / total_in * 100.0) if total_in > 0 else 0.0
 
-    lines = [
+    facts = [
         (
-            f"• Net Cash Flow: Income ${total_in:,.2f} vs Expenses ${total_out:,.2f} "
-            f"-> Net {'+' if savings >= 0 else '-'}${abs(savings):,.2f} "
-            f"({savings_rate:.1f}% savings rate)."
-        )
+            f"Period: {work['Date'].min():%Y-%m-%d} to "
+            f"{work['Date'].max():%Y-%m-%d} ({len(work)} transactions)."
+        ),
+        (
+            f"Income ${total_in:,.2f}; Expenses ${total_out:,.2f}; "
+            f"Net Cash Flow {'+' if net >= 0 else '-'}${abs(net):,.2f}; "
+            f"Savings rate {rate:.1f}%."
+        ),
     ]
 
     if not expenses.empty:
-        by_cat = expenses.groupby("Category")["Amount"].sum().sort_values(ascending=False)
+        by_cat = (
+            expenses.groupby("Category")["Amount"]
+            .agg(["sum", "count"])
+            .sort_values("sum", ascending=False)
+        )
         top_parts = [
-            f"{cat} (${amt:,.2f}, {amt / total_out * 100:.0f}%)"
-            for cat, amt in by_cat.head(3).items()
+            (
+                f"{cat} (${float(row['sum']):,.2f}, "
+                f"{float(row['sum']) / total_out * 100:.0f}%, "
+                f"{int(row['count'])} tx)"
+            )
+            for cat, row in by_cat.head(3).iterrows()
         ]
-        lines.append(f"• Top Expense Categories: {', '.join(top_parts)}.")
+        facts.append(f"Top expense categories by amount: {', '.join(top_parts)}.")
+
+        by_frequency = by_cat.sort_values(["count", "sum"], ascending=False)
+        frequent_cat = str(by_frequency.index[0])
+        frequent_row = by_frequency.iloc[0]
+        facts.append(
+            f"Most frequent expense category: {frequent_cat} "
+            f"({int(frequent_row['count'])} transactions, "
+            f"${float(frequent_row['sum']):,.2f})."
+        )
 
         avg_exp = float(expenses["Amount"].mean())
         biggest = expenses.iloc[int(expenses["Amount"].to_numpy().argmax())]
-        lines.append(
-            f"• Typical vs Largest Expense: Average ${avg_exp:,.2f}; "
-            f"largest was ${float(biggest['Amount']):,.2f} in {biggest['Category']} "
-            f"({biggest.get('Description', '') or 'No description'})."
+        facts.append(
+            f"Average expense ${avg_exp:,.2f}; largest single expense "
+            f"${float(biggest['Amount']):,.2f} in {biggest['Category']} "
+            f"({biggest.get('Description', '') or 'no description'})."
         )
+    else:
+        facts.append("No expenses recorded.")
 
-    months = work["Date"].dt.to_period("M").nunique()
-    if months >= 2:
-        monthly_exp = (
+    if not income.empty:
+        income_parts = [
+            f"{cat} (${float(val):,.2f})"
+            for cat, val in income.groupby("Category")["Amount"]
+            .sum()
+            .sort_values(ascending=False)
+            .items()
+        ]
+        facts.append(f"Income by category: {', '.join(income_parts)}.")
+    else:
+        facts.append("No income recorded.")
+
+    if not expenses.empty:
+        monthly = (
             expenses.assign(Month=expenses["Date"].dt.to_period("M").astype(str))
             .groupby("Month")["Amount"]
             .sum()
             .sort_index()
         )
-        if len(monthly_exp) >= 2:
-            prev_m, curr_m = monthly_exp.index[-2], monthly_exp.index[-1]
-            prev_v, curr_v = float(monthly_exp.iloc[-2]), float(monthly_exp.iloc[-1])
+        if len(monthly) >= 2:
+            prev_m, curr_m = monthly.index[-2], monthly.index[-1]
+            prev_v, curr_v = float(monthly.iloc[-2]), float(monthly.iloc[-1])
             diff = curr_v - prev_v
             direction = "up" if diff > 0 else "down"
-            lines.append(
-                f"• Month-over-Month Spend: {curr_m} (${curr_v:,.2f}) is {direction} "
-                f"${abs(diff):,.2f} compared to {prev_m} (${prev_v:,.2f})."
+            facts.append(
+                f"Latest month spend: {curr_m} ${curr_v:,.2f}, {direction} "
+                f"${abs(diff):,.2f} vs {prev_m} ${prev_v:,.2f}."
             )
 
-    if savings_rate < 20.0 and total_in > 0:
-        lines.append(
-            "\nRecommendation: Your savings rate is below 20%. Review your top 2 expense categories to free up monthly cash flow."
+    account_net = (
+        work.assign(
+            Signed=work["Amount"].where(work["Type"] == "Income", -work["Amount"])
         )
-    else:
-        lines.append(
-            "\nRecommendation: Strong cash flow discipline — keep directing surplus into your savings goal."
-        )
+        .groupby("Account")["Signed"]
+        .sum()
+        .sort_values(ascending=False)
+    )
+    if not account_net.empty:
+        account_parts = [
+            f"{account} {'+' if float(value) >= 0 else '-'}"
+            f"${abs(float(value)):,.2f}"
+            for account, value in account_net.items()
+        ]
+        facts.append(f"Account net cash flow: {', '.join(account_parts)}.")
 
-    clean_lines = [line.strip("\n") for line in lines]
-    return _with_notice("\n\n".join(clean_lines), warning)
+    return facts
+
+
+def _spending_recommendation(df: pd.DataFrame) -> str:
+    """Return the deterministic recommendation used when AI is unavailable."""
+    work = _prepare_df(df)
+    if work.empty:
+        return "No valid transaction records available for analysis."
+    income = float(work.loc[work["Type"] == "Income", "Amount"].sum())
+    expenses = float(work.loc[work["Type"] == "Expense", "Amount"].sum())
+    savings_rate = ((income - expenses) / income * 100.0) if income > 0 else 0.0
+    if savings_rate < 20.0 and income > 0:
+        return (
+            "Recommendation: Your savings rate is below 20%. Review your top 2 "
+            "expense categories to free up monthly cash flow."
+        )
+    return (
+        "Recommendation: Strong cash flow discipline — keep directing surplus "
+        "into your savings goal."
+    )
+
+
+def analyze_spending(df: pd.DataFrame) -> str:
+    """Provide financial insights from transaction data."""
+    if df is None or df.empty:
+        return "No transaction data available for analysis."
+
+    facts = _spending_facts(df)
+    if not facts:
+        return "No valid transaction records available for analysis."
+    snapshot = "Verified snapshot:\n" + "\n".join(
+        f"• {fact}" for fact in facts
+    )
+    # The app tracks transaction flow, not account balances. Keep account
+    # flow in the user-visible snapshot but out of the advice prompt so the
+    # model cannot turn it into debt or payoff advice.
+    prompt_facts = [
+        fact for fact in facts if not fact.startswith("Account net cash flow:")
+    ]
+
+    prompt = (
+        "You are a concise personal finance advisor. Write 3-4 specific, "
+        "actionable recommendations using ONLY the verified facts below.\n"
+        "Rules:\n"
+        "- Do not invent or recalculate numbers.\n"
+        "- Do not call a category 'largest' or 'highest' unless it is first in "
+        "'Top expense categories by amount'.\n"
+        "- Refer to transaction counts as 'most frequent', not 'largest'.\n"
+        "- The app tracks transactions, not account balances; do not give "
+        "advice about paying off, owing, or clearing account balances.\n"
+        "- Each recommendation must name a concrete action and a target, "
+        "amount, or next step; avoid generic advice like 'monitor' or 'keep "
+        "track'.\n"
+        "- Use the facts to justify the action, but do not repeat the full "
+        "snapshot.\n\n"
+        "VERIFIED FACTS:\n"
+        + "\n".join(f"- {fact}" for fact in prompt_facts)
+    )
+    online_res, warning = _call_chat_completion([{"role": "user", "content": prompt}])
+    if online_res:
+        return f"{snapshot}\n\nAI recommendations:\n{online_res}"
+
+    recommendation = _spending_recommendation(df)
+    return _with_notice(f"{snapshot}\n\n{recommendation}", warning)
 
 
 def budget_advice(df: pd.DataFrame, budgets: dict[str, float]) -> str:

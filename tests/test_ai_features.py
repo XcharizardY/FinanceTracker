@@ -30,6 +30,18 @@ def _sample_df() -> pd.DataFrame:
     )
 
 
+def _ranking_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {"Date": "2026-01-01", "Type": "Expense", "Category": "Bills", "Account": "Bank", "Amount": 200.0, "Description": "Rent"},
+            {"Date": "2026-01-02", "Type": "Expense", "Category": "Food", "Account": "Cash", "Amount": 10.0, "Description": "Coffee"},
+            {"Date": "2026-01-03", "Type": "Expense", "Category": "Food", "Account": "Cash", "Amount": 10.0, "Description": "Lunch"},
+            {"Date": "2026-01-04", "Type": "Expense", "Category": "Food", "Account": "Cash", "Amount": 10.0, "Description": "Dinner"},
+            {"Date": "2026-02-01", "Type": "Income", "Category": "Salary", "Account": "Bank", "Amount": 500.0, "Description": "Salary"},
+        ]
+    )
+
+
 def test_suggest_category_offline(monkeypatch) -> None:
     monkeypatch.setattr(ai_features, "_get_api_key", lambda: None)
     cats = ["Salary", "Food", "Transport", "Bills", "Other"]
@@ -49,6 +61,57 @@ def test_analyze_spending_and_budget_advice_offline(monkeypatch) -> None:
     advice = ai_features.budget_advice(df, {"Bills": 100.0, "Food": 500.0})
     assert "2026-02" in advice
     assert "OVER BUDGET" in advice
+
+
+def test_spending_facts_separate_top_amount_from_most_frequent() -> None:
+    facts = ai_features._spending_facts(_ranking_df())
+    text = "\n".join(facts)
+
+    assert "Top expense categories by amount: Bills ($200.00, 87%, 1 tx)" in text
+    assert "Most frequent expense category: Food (3 transactions, $30.00)" in text
+    assert "Income by category: Salary ($500.00)" in text
+    assert "Account net cash flow: Bank +$300.00" in text
+
+
+def test_analyze_spending_puts_verified_snapshot_first(monkeypatch) -> None:
+    captured: dict[str, str] = {}
+
+    def fake_call(messages):
+        captured["prompt"] = messages[0]["content"]
+        return "AI advice", None
+
+    monkeypatch.setattr(ai_features, "_call_chat_completion", fake_call)
+
+    report = ai_features.analyze_spending(_ranking_df())
+
+    assert report.startswith("Verified snapshot:")
+    assert "• Top expense categories by amount: Bills" in report
+    assert "• Most frequent expense category: Food" in report
+    assert "• Account net cash flow: Bank +$300.00" in report
+    assert "AI recommendations:\nAI advice" in report
+
+    prompt = captured["prompt"]
+    assert "VERIFIED FACTS:" in prompt
+    assert "Most frequent expense category: Food" in prompt
+    assert "Do not call a category 'largest'" in prompt
+    assert "paying off, owing, or clearing account balances" in prompt
+    assert "Account net cash flow" not in prompt
+
+
+def test_analyze_spending_offline_fallback_keeps_snapshot(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ai_features,
+        "_call_chat_completion",
+        lambda messages: (None, "API unavailable — using offline analytics."),
+    )
+
+    report = ai_features.analyze_spending(_ranking_df())
+
+    assert report.startswith("Note: API unavailable")
+    assert "Verified snapshot:" in report
+    assert "• Top expense categories by amount: Bills" in report
+    assert "Recommendation:" in report
+    assert "AI recommendations:" not in report
 
 
 def test_chat_assistant_offline_queries(monkeypatch) -> None:
@@ -337,7 +400,9 @@ def test_gemini_rest_fallback_formats_payload_and_extracts_text(
     assert [c["role"] for c in body["contents"]] == ["user", "model", "user"]
 
 
-def _fake_rest_with_quota(monkeypatch, tmp_path, exhausted: set[str]) -> list[str]:
+def _fake_rest_with_errors(
+    monkeypatch, tmp_path, errors: dict[str, str]
+) -> list[str]:
     config_path = tmp_path / "ai_config.json"
     monkeypatch.setattr(ai_features, "CONFIG_PATH", str(config_path))
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestGeminiKey123456")
@@ -353,17 +418,23 @@ def _fake_rest_with_quota(monkeypatch, tmp_path, exhausted: set[str]) -> list[st
 
     def fake_rest(api_key, base_url, model, system_instruction, turns):
         called_models.append(model)
-        if model in exhausted:
-            raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+        if model in errors:
+            raise RuntimeError(errors[model])
         return "Fallback response"
 
     monkeypatch.setattr(ai_features, "_generate_with_rest", fake_rest)
     return called_models
 
 
+def _all_models() -> list[str]:
+    return [ai_features.DEFAULT_MODEL, *ai_features.FALLBACK_MODELS]
+
+
 def test_gemini_quota_falls_back_to_next_model(tmp_path, monkeypatch) -> None:
-    called_models = _fake_rest_with_quota(
-        monkeypatch, tmp_path, {ai_features.DEFAULT_MODEL}
+    called_models = _fake_rest_with_errors(
+        monkeypatch,
+        tmp_path,
+        {ai_features.DEFAULT_MODEL: "429 RESOURCE_EXHAUSTED: quota exceeded"},
     )
 
     reply, warning = ai_features._call_chat_completion(
@@ -378,8 +449,10 @@ def test_gemini_quota_falls_back_to_next_model(tmp_path, monkeypatch) -> None:
 def test_gemini_quota_warning_after_all_models_are_exhausted(
     tmp_path, monkeypatch
 ) -> None:
-    exhausted = {ai_features.DEFAULT_MODEL, *ai_features.FALLBACK_MODELS}
-    called_models = _fake_rest_with_quota(monkeypatch, tmp_path, exhausted)
+    errors = {
+        model: "429 RESOURCE_EXHAUSTED: quota exceeded" for model in _all_models()
+    }
+    called_models = _fake_rest_with_errors(monkeypatch, tmp_path, errors)
 
     reply, warning = ai_features._call_chat_completion(
         [{"role": "user", "content": "Coffee?"}]
@@ -387,7 +460,38 @@ def test_gemini_quota_warning_after_all_models_are_exhausted(
 
     assert reply is None
     assert warning == "API quota exceeded — switched to offline analytics."
-    assert called_models == [
-        ai_features.DEFAULT_MODEL,
-        *ai_features.FALLBACK_MODELS,
-    ]
+    assert called_models == _all_models()
+
+
+def test_gemini_transient_error_falls_back_to_next_model(
+    tmp_path, monkeypatch
+) -> None:
+    called_models = _fake_rest_with_errors(
+        monkeypatch,
+        tmp_path,
+        {ai_features.DEFAULT_MODEL: "503 UNAVAILABLE: high demand"},
+    )
+
+    reply, warning = ai_features._call_chat_completion(
+        [{"role": "user", "content": "Coffee?"}]
+    )
+
+    assert reply == "Fallback response"
+    assert warning is None
+    assert called_models == [ai_features.DEFAULT_MODEL, ai_features.FALLBACK_MODELS[0]]
+
+
+def test_gemini_transient_warning_after_all_models_fail(
+    tmp_path, monkeypatch
+) -> None:
+    errors = {model: "504 DEADLINE_EXCEEDED" for model in _all_models()}
+    called_models = _fake_rest_with_errors(monkeypatch, tmp_path, errors)
+
+    reply, warning = ai_features._call_chat_completion(
+        [{"role": "user", "content": "Coffee?"}]
+    )
+
+    assert reply is None
+    assert warning is not None
+    assert warning.startswith("API unavailable (504")
+    assert called_models == _all_models()

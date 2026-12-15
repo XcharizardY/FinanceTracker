@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 import threading
 import traceback
@@ -209,7 +210,7 @@ class AiFeatures(Protocol):
 
 ai_features: AiFeatures | None = _ai_features
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 UPDATE_URL = "https://raw.githubusercontent.com/XcharizardY/FinanceTracker/main/data/version.json"
 UPDATE_TIMEOUT_SEC = 5
 
@@ -227,6 +228,15 @@ def _format_load_reasons(reasons: dict[str, int]) -> str:
     return "\n".join(
         f"• {label}: {count}" for label, count in sorted(reasons.items())
     )
+
+
+def _format_ai_report_body(text: str) -> str:
+    """Render the light Markdown returned by Gemini inside the report HTML."""
+    escaped = html.escape(text)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"(?m)^(\d+)\.\s+", r"<b>\1.</b> ", escaped)
+    escaped = re.sub(r"(?m)^[-*]\s+", "• ", escaped)
+    return escaped.replace("\n", "<br>")
 
 
 class NumericTableItem(QTableWidgetItem):
@@ -3664,7 +3674,7 @@ class FinanceApp(QWidget):
 
     def _display_ai_report(self, title: str, result: str) -> None:
         safe_title = html.escape(title)
-        safe_body = html.escape(result).replace("\n", "<br>")
+        safe_body = _format_ai_report_body(result)
         self.ai_report_view.setHtml(
             f"<div style='font-family: Segoe UI, sans-serif; color: {TEXT_PRIMARY};'>"
             f"<div style='font-size: 15px; font-weight: 700; color: {BRAND_YELLOW}; "

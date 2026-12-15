@@ -367,3 +367,15 @@ def test_transactions_duplicate_bulk_category_and_copy_report(
         assert len(window.canvas.figure.axes) == 2
     finally:
         window.close()
+
+
+def test_ai_report_markdown_is_rendered_safely() -> None:
+    body = app_module._format_ai_report_body(
+        "**Bold** & <tag>\n1. First\n- Item"
+    )
+
+    assert "<b>Bold</b>" in body
+    assert "&amp;" in body
+    assert "&lt;tag&gt;" in body
+    assert "<b>1.</b> First" in body
+    assert "• Item" in body
