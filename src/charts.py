@@ -1,4 +1,4 @@
-"""Matplotlib chart rendering helpers for Finance Tracker Pro."""
+"""Matplotlib chart rendering helpers for Finance Tracker."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import Any
 
 import pandas as pd
 from matplotlib.figure import Figure
+from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter
 
 from theme import (
@@ -14,28 +15,27 @@ from theme import (
     BORDER_DEFAULT,
     BORDER_SUBTLE,
     BRAND_YELLOW,
-    COLOR_AI,
-    COLOR_EXPENSE,
-    COLOR_INCOME,
-    COLOR_TRANSFER,
+    BRAND_YELLOW_DEEP,
+    BRAND_YELLOW_PALE,
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
+    YELLOW_RAMP,
 )
 
 BG_OUTER = BG_CARD
 BG_PANEL = BG_CARD
-GRID_COLOR = "#232B3B"
-LINE_COLORS = [COLOR_TRANSFER, COLOR_EXPENSE, COLOR_INCOME]
-PIE_COLORS = [
-    COLOR_TRANSFER,
-    COLOR_EXPENSE,
-    BRAND_YELLOW,
-    COLOR_INCOME,
-    COLOR_AI,
-    "#F472B6",
-    "#22D3EE",
-]
+GRID_COLOR = BORDER_SUBTLE
+LINE_COLORS = [BRAND_YELLOW, TEXT_SECONDARY, BRAND_YELLOW_PALE]
+PIE_COLORS = list(YELLOW_RAMP)
+
+
+def _truncate_label(label: str, max_len: int = 18) -> str:
+    """Shorten long category names so chart legends and axes stay readable."""
+    text = str(label).strip()
+    if len(text) <= max_len:
+        return text
+    return f"{text[: max_len - 1].rstrip()}…"
 
 
 def _format_axis_currency(value: float, _pos: Any = None) -> str:
@@ -124,7 +124,7 @@ def render_overview_charts(fig: Figure, df: pd.DataFrame) -> None:
     monthly = (
         plot_df.groupby([month_index, "Type"])["Amount"]
         .sum()
-        .unstack(fill_value=0.0)
+        .unstack(fill_value=0)
         .sort_index()
     )
     monthly["Savings"] = monthly.get("Income", 0.0) - monthly.get("Expense", 0.0)
@@ -158,8 +158,17 @@ def render_overview_charts(fig: Figure, df: pd.DataFrame) -> None:
             )
             if col in ("Income", "Expense"):
                 ax1.fill_between(x_vals, y_vals, 0, color=color, alpha=0.08)
-        ax1.set_xticks(x_vals)
-        ax1.set_xticklabels(list(monthly.index))
+        labels = list(monthly.index)
+        if len(labels) > 8:
+            step = max(1, (len(labels) + 7) // 8)
+            tick_positions = list(range(0, len(labels), step))
+            if tick_positions[-1] != len(labels) - 1:
+                tick_positions.append(len(labels) - 1)
+            ax1.set_xticks(tick_positions)
+            ax1.set_xticklabels([labels[i] for i in tick_positions])
+        else:
+            ax1.set_xticks(x_vals)
+            ax1.set_xticklabels(labels)
 
     ax1.axhline(0, color=BORDER_DEFAULT, linewidth=0.9)
     ax1.set_xlabel("")
@@ -218,7 +227,7 @@ def render_overview_charts(fig: Figure, df: pd.DataFrame) -> None:
     total_value = float(expenses.sum())
     colors = [PIE_COLORS[i % len(PIE_COLORS)] for i in range(len(expenses))]
     wedges, _ = ax2.pie(
-        expenses.values,
+        expenses.to_numpy(dtype=float),
         colors=colors,
         wedgeprops={"edgecolor": BG_PANEL, "linewidth": 2.2, "width": 0.33},
         startangle=90,
@@ -246,7 +255,7 @@ def render_overview_charts(fig: Figure, df: pd.DataFrame) -> None:
         fontsize=7.0,
     )
     legend_labels = [
-        f"{cat}  ${val:,.0f} ({val / total_value * 100:.0f}%)"
+        f"{_truncate_label(cat)}  ${val:,.0f} ({val / total_value * 100:.0f}%)"
         for cat, val in zip(expenses.index, expenses.values)
     ]
     ax2.legend(
@@ -277,19 +286,9 @@ def render_budget_chart(fig: Figure, rows: list[dict[str, Any]]) -> None:
         return
 
     active = active[:10][::-1]
-    categories = [row["category"] for row in active]
+    categories = [_truncate_label(row["category"]) for row in active]
     spent_vals = [row["spent"] for row in active]
     limit_vals = [row["limit"] for row in active]
-    bar_colors = []
-    for row in active:
-        if row["status"] == "Over Budget":
-            bar_colors.append(COLOR_EXPENSE)
-        elif row["status"] == "Near Limit":
-            bar_colors.append(BRAND_YELLOW)
-        elif row["status"] == "No Budget":
-            bar_colors.append(COLOR_TRANSFER)
-        else:
-            bar_colors.append(COLOR_INCOME)
 
     ax.set_facecolor(BG_PANEL)
     ax.set_title(
@@ -309,9 +308,50 @@ def render_budget_chart(fig: Figure, rows: list[dict[str, Any]]) -> None:
         color=BG_ELEVATED,
         edgecolor=BORDER_DEFAULT,
         linewidth=1.0,
-        label="Budget Target",
     )
-    ax.barh(y_pos, spent_vals, height=0.38, color=bar_colors, label="Spent")
+
+    for y, spent, row in zip(y_pos, spent_vals, active):
+        status = row["status"]
+        if status == "Over Budget":
+            color, edge, hatch = BRAND_YELLOW, BRAND_YELLOW_PALE, "///"
+        elif status == "Near Limit":
+            color, edge, hatch = BRAND_YELLOW_PALE, BRAND_YELLOW, None
+        elif status == "No Budget":
+            color, edge, hatch = TEXT_MUTED, BORDER_DEFAULT, None
+        else:
+            color, edge, hatch = BRAND_YELLOW_DEEP, BORDER_DEFAULT, None
+        ax.barh(
+            y,
+            spent,
+            height=0.38,
+            color=color,
+            edgecolor=edge,
+            linewidth=0.9,
+            hatch=hatch,
+        )
+
+    max_val = max(max(spent_vals, default=0.0), max(limit_vals, default=0.0), 1.0)
+    ax.set_xlim(0, max_val * 1.22)
+    label_offset = max_val * 0.02
+    for y, spent, limit, row in zip(y_pos, spent_vals, limit_vals, active):
+        bar_end = max(spent, limit)
+        if limit > 0:
+            label = f"{row['percent']:.0f}%"
+        else:
+            label = _format_axis_currency(spent)
+        label_color = (
+            BRAND_YELLOW if row["status"] == "Over Budget" else TEXT_SECONDARY
+        )
+        ax.text(
+            bar_end + label_offset,
+            y,
+            label,
+            va="center",
+            ha="left",
+            color=label_color,
+            fontsize=8.0,
+            fontweight="bold" if row["status"] == "Over Budget" else "normal",
+        )
 
     ax.set_yticks(y_pos)
     ax.set_yticklabels(categories, color=TEXT_PRIMARY, fontsize=9)
@@ -324,15 +364,32 @@ def render_budget_chart(fig: Figure, rows: list[dict[str, Any]]) -> None:
         ax.spines[spine].set_visible(False)
     ax.spines["bottom"].set_color(BORDER_SUBTLE)
 
+    handles = [
+        Patch(facecolor=BG_ELEVATED, edgecolor=BORDER_DEFAULT, label="Budget target"),
+        Patch(facecolor=BRAND_YELLOW_DEEP, edgecolor=BORDER_DEFAULT, label="Spent"),
+    ]
+    if any(row["status"] == "Near Limit" for row in active):
+        handles.append(
+            Patch(facecolor=BRAND_YELLOW_PALE, edgecolor=BRAND_YELLOW, label="Near limit")
+        )
+    handles.append(
+        Patch(
+            facecolor=BRAND_YELLOW,
+            edgecolor=BRAND_YELLOW_PALE,
+            hatch="///",
+            label="Over budget",
+        )
+    )
     legend = ax.legend(
-        fontsize=8.2,
+        handles=handles,
+        fontsize=7.6,
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.09),
-        ncol=2,
+        bbox_to_anchor=(0.5, -0.1),
+        ncol=len(handles),
         frameon=False,
         labelcolor=TEXT_SECONDARY,
-        handlelength=1.2,
-        columnspacing=1.4,
+        handlelength=1.0,
+        columnspacing=1.0,
     )
     if legend:
         for text in legend.get_texts():

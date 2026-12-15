@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import math
+import os
 from collections.abc import Callable
 from typing import Any
 
 import pandas as pd
 import qtawesome as qta
-from PyQt6.QtCore import QDate, Qt
+from PyQt6.QtCore import QDate, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDateEdit,
     QDialog,
@@ -29,13 +32,27 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ai_features import DEFAULT_MODEL
 from models import (
     DEFAULT_CATEGORY,
+    LOGO_MARK_PATH,
+    LOGO_PATH,
     TRANSACTION_TYPES,
     TRANSFER_CATEGORY,
     format_currency,
+    normalize_base_url,
+    parse_amount,
 )
-from theme import BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY
+from security import MIN_PASSWORD_LENGTH, is_encryption_available, verify_password
+from theme import (
+    BORDER_SUBTLE,
+    BRAND_YELLOW,
+    BRAND_YELLOW_BORDER,
+    BRAND_YELLOW_TINT,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+)
 
 
 def _style_dialog_buttons(buttons: QDialogButtonBox) -> None:
@@ -43,8 +60,38 @@ def _style_dialog_buttons(buttons: QDialogButtonBox) -> None:
     cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
     if cancel is not None:
         cancel.setProperty("secondary", "true")
-        cancel.style().unpolish(cancel)
-        cancel.style().polish(cancel)
+        style = cancel.style()
+        if style is not None:
+            style.unpolish(cancel)
+            style.polish(cancel)
+
+
+_ACTIVE_SUGGESTION_WORKERS: set[_SuggestionWorker] = set()
+
+
+class _SuggestionWorker(QThread):
+    """Run an AI categorization request without freezing the dialog."""
+
+    finished_signal = pyqtSignal(str)
+    error_signal = pyqtSignal(str)
+
+    def __init__(
+        self,
+        suggest_fn: Callable[[str, list[str]], str | None],
+        description: str,
+        categories: list[str],
+    ) -> None:
+        super().__init__()
+        self._suggest_fn = suggest_fn
+        self._description = description
+        self._categories = list(categories)
+
+    def run(self) -> None:
+        try:
+            result = self._suggest_fn(self._description, self._categories)
+            self.finished_signal.emit(str(result or ""))
+        except Exception as exc:  # noqa: BLE001 - reported in the dialog
+            self.error_signal.emit(str(exc))
 
 
 class TransactionDialog(QDialog):
@@ -64,6 +111,8 @@ class TransactionDialog(QDialog):
         self._categories = list(categories)
         self._accounts = list(accounts)
         self._suggest_fn = suggest_fn
+        self._suggest_thread: _SuggestionWorker | None = None
+        self._dialog_closed = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -104,7 +153,7 @@ class TransactionDialog(QDialog):
         if suggest_fn is not None:
             self.suggest_btn = QPushButton(" Auto")
             self.suggest_btn.setProperty("aiAccent", "true")
-            self.suggest_btn.setIcon(qta.icon("fa5s.magic", color="#DDD6FE"))
+            self.suggest_btn.setIcon(qta.icon("fa5s.magic", color=BRAND_YELLOW))
             self.suggest_btn.clicked.connect(self._apply_suggestion)
             desc_row.addWidget(self.suggest_btn)
 
@@ -128,7 +177,12 @@ class TransactionDialog(QDialog):
         self.account_input.currentTextChanged.connect(self._ensure_distinct_accounts)
 
         if initial:
-            dt = pd.to_datetime(initial.get("Date"), errors="coerce")
+            raw_date = initial.get("Date")
+            dt = (
+                pd.to_datetime(str(raw_date), errors="coerce")
+                if raw_date is not None
+                else pd.NaT
+            )
             if pd.notna(dt):
                 self.date_input.setDate(QDate(dt.year, dt.month, dt.day))
             else:
@@ -185,21 +239,60 @@ class TransactionDialog(QDialog):
     def _apply_suggestion(self) -> None:
         if self._suggest_fn is None or self.type_input.currentText() == TRANSFER_CATEGORY:
             return
+        if self.suggest_btn is None:
+            return
+        if self._suggest_thread is not None and self._suggest_thread.isRunning():
+            return
         desc = self.desc_input.text().strip()
         if not desc:
             QMessageBox.information(self, "Missing Description", "Enter a description first.")
             return
-        cat = self._suggest_fn(desc, self._categories)
-        if cat:
-            self._select_combo(self.category_input, cat)
+
+        self.suggest_btn.setEnabled(False)
+        self.suggest_btn.setText(" Thinking…")
+        worker = _SuggestionWorker(self._suggest_fn, desc, self._categories)
+        app = QApplication.instance()
+        if app is not None:
+            worker.setParent(app)
+        worker.finished_signal.connect(self._on_suggestion_ready)
+        worker.error_signal.connect(self._on_suggestion_error)
+        worker.finished.connect(lambda w=worker: _ACTIVE_SUGGESTION_WORKERS.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        self._suggest_thread = worker
+        _ACTIVE_SUGGESTION_WORKERS.add(worker)
+        worker.start()
+
+    def done(self, result: int) -> None:
+        self._dialog_closed = True
+        super().done(result)
+
+    def _finish_suggestion(self) -> None:
+        if self.suggest_btn is not None:
+            self.suggest_btn.setEnabled(True)
+            self.suggest_btn.setText(" Auto")
+        self._suggest_thread = None
+
+    def _on_suggestion_ready(self, category: str) -> None:
+        self._finish_suggestion()
+        if self._dialog_closed:
+            return
+        if category and self.type_input.currentText() != TRANSFER_CATEGORY:
+            self._select_combo(self.category_input, category)
+
+    def _on_suggestion_error(self, message: str) -> None:
+        self._finish_suggestion()
+        if self._dialog_closed:
+            return
+        QMessageBox.warning(
+            self, "Auto-Tag", f"Could not suggest a category: {message}"
+        )
 
     def _on_accept(self) -> None:
-        try:
-            amt = float(self.amount_input.text().strip())
-            if not math.isfinite(amt) or amt <= 0:
-                raise ValueError
-        except ValueError:
+        amt = parse_amount(self.amount_input.text())
+        if amt is None or amt <= 0:
             QMessageBox.warning(self, "Invalid Amount", "Amount must be a positive number.")
+            self.amount_input.setFocus()
+            self.amount_input.selectAll()
             return
         if self.type_input.currentText() == TRANSFER_CATEGORY:
             destination = self.to_account_input.currentText().strip()
@@ -219,13 +312,14 @@ class TransactionDialog(QDialog):
     def get_transaction(self) -> dict[str, Any]:
         """Return the validated transaction dictionary."""
         is_transfer = self.type_input.currentText() == TRANSFER_CATEGORY
+        amt = parse_amount(self.amount_input.text())
         return {
             "Date": pd.Timestamp(self.date_input.date().toPyDate()),
             "Type": self.type_input.currentText(),
             "Category": TRANSFER_CATEGORY if is_transfer else self.category_input.currentText(),
             "Account": self.account_input.currentText(),
             "Transfer To": self.to_account_input.currentText() if is_transfer else "",
-            "Amount": float(self.amount_input.text().strip()),
+            "Amount": float(amt if amt is not None else 0.0),
             "Description": self.desc_input.text().strip(),
         }
 
@@ -276,6 +370,7 @@ class ManageItemsDialog(QDialog):
         self.new_input.setPlaceholderText(f"New {noun.lower()} name...")
         self.new_input.returnPressed.connect(self._add_item)
         add_btn = QPushButton("Add")
+        add_btn.setProperty("secondary", "true")
         add_btn.clicked.connect(self._add_item)
         add_row.addWidget(self.new_input, stretch=1)
         add_row.addWidget(add_btn)
@@ -478,6 +573,7 @@ class SettingsDialog(QDialog):
         parent: QWidget | None,
         savings_goal: float,
         ai_config: dict[str, str],
+        check_updates: bool = True,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Application Settings")
@@ -500,44 +596,79 @@ class SettingsDialog(QDialog):
         self.goal_spin.setPrefix("$")
         self.goal_spin.setValue(savings_goal)
 
+        self.check_updates_box = QCheckBox("Check for updates at startup")
+        self.check_updates_box.setChecked(check_updates)
+        self.check_updates_box.setToolTip(
+            "Downloads a small version file from GitHub at startup. "
+            "No transaction data is sent. Turn this off for a fully offline app."
+        )
+
         self.api_key_input = QLineEdit()
         self.api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_input.setPlaceholderText("sk-... (optional)")
+        self.api_key_input.setPlaceholderText("AIza... (optional)")
         self.api_key_input.setToolTip(
-            "Leave empty to use the built-in offline analytics engine."
+            "Enter a Google Gemini API key, or leave empty to use the built-in offline analytics engine."
         )
         self.api_key_input.setText(ai_config.get("api_key", ""))
 
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
-        self.model_combo.addItems(["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-3.5-turbo"])
-        self.model_combo.setCurrentText(ai_config.get("model", "gpt-4o-mini") or "gpt-4o-mini")
+        self.model_combo.addItems(
+            [
+                DEFAULT_MODEL,
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+            ]
+        )
+        current_model = str(ai_config.get("model", "")).strip()
+        if not current_model:
+            current_model = DEFAULT_MODEL
+        self.model_combo.setCurrentText(current_model)
 
         self.base_url_input = QLineEdit()
         self.base_url_input.setPlaceholderText("Optional API base URL")
         self.base_url_input.setToolTip(
-            "Only needed for OpenAI-compatible endpoints other than api.openai.com."
+            "Only needed for custom Gemini API proxies or local endpoints. "
+            "Use https:// for remote hosts; http:// is allowed only for localhost."
         )
         self.base_url_input.setText(ai_config.get("base_url", ""))
 
         form.addRow("Savings Goal:", self.goal_spin)
+        form.addRow("Updates:", self.check_updates_box)
 
         ai_section = QLabel("AI assistant (optional)")
         ai_section.setStyleSheet(section_style)
         form.addRow(ai_section)
 
-        form.addRow("OpenAI API Key:", self.api_key_input)
+        form.addRow("Gemini API Key:", self.api_key_input)
         form.addRow("AI Model:", self.model_combo)
         form.addRow("Custom Base URL:", self.base_url_input)
         layout.addLayout(form)
+
+        base_url_hint = QLabel(
+            "Use https:// for remote endpoints; http:// is allowed only for localhost."
+        )
+        base_url_hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
+        layout.addWidget(base_url_hint)
 
         hint = QLabel("Leave the API key empty to use the offline analytics engine.")
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
         layout.addWidget(hint)
 
-        note = QLabel("AI settings are saved to ai_config.json (ignored by git).")
+        note = QLabel("AI settings are saved to ai_config.json in your user data folder.")
         note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
         layout.addWidget(note)
+
+        privacy = QLabel(
+            "Local-first: your ledger stays on this computer. When online AI is "
+            "enabled, a summary of the requested transactions is sent to the "
+            "endpoint you configure. The offline engine sends nothing. The API "
+            "key is stored unencrypted in ai_config.json."
+        )
+        privacy.setWordWrap(True)
+        privacy.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
+        layout.addWidget(privacy)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
@@ -547,10 +678,331 @@ class SettingsDialog(QDialog):
         _style_dialog_buttons(buttons)
         layout.addWidget(buttons)
 
+    def accept(self) -> None:
+        """Validate the optional base URL before closing the dialog."""
+        try:
+            normalize_base_url(self.base_url_input.text())
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Base URL", str(exc))
+            self.base_url_input.setFocus()
+            return
+        super().accept()
+
     def values(self) -> dict[str, Any]:
         return {
             "savings_goal": float(self.goal_spin.value()),
+            "check_updates": self.check_updates_box.isChecked(),
             "api_key": self.api_key_input.text().strip(),
-            "model": self.model_combo.currentText().strip() or "gpt-4o-mini",
+            "model": self.model_combo.currentText().strip() or DEFAULT_MODEL,
             "base_url": self.base_url_input.text().strip(),
+        }
+
+
+class LoginDialog(QDialog):
+    """Modal unlock prompt shown at startup or when locking the app."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        verify_fn: Callable[[str], tuple[bool, bytes | None]] | None = None,
+        cancel_label: str = "Quit",
+        subtitle: str | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Unlock Finance Tracker")
+        self.setMinimumWidth(410)
+        self._verify_fn = verify_fn or verify_password
+        self._failed_attempts = 0
+        self._cooldown_remaining = 0
+        self.cipher_key: bytes | None = None
+
+        self._cooldown_timer = QTimer(self)
+        self._cooldown_timer.setInterval(1000)
+        self._cooldown_timer.timeout.connect(self._tick_cooldown)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        logo = QLabel()
+        mark_path = LOGO_MARK_PATH if os.path.exists(LOGO_MARK_PATH) else LOGO_PATH
+        if os.path.exists(mark_path):
+            logo.setPixmap(
+                QPixmap(mark_path).scaled(
+                    38,
+                    38,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        header.addWidget(logo)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        title = QLabel("Unlock Finance Tracker")
+        title.setStyleSheet(
+            f"font-size: 17px; font-weight: 700; color: {TEXT_PRIMARY};"
+        )
+        subtitle_lbl = QLabel(
+            subtitle or "Enter your password or PIN to access your ledger."
+        )
+        subtitle_lbl.setStyleSheet(f"font-size: 12px; color: {TEXT_SECONDARY};")
+        subtitle_lbl.setWordWrap(True)
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle_lbl)
+        header.addLayout(title_col, stretch=1)
+        layout.addLayout(header)
+
+        self.password_input = QLineEdit()
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_input.setPlaceholderText("Password or PIN")
+        self.password_input.returnPressed.connect(self._attempt_unlock)
+        layout.addWidget(self.password_input)
+
+        self.show_chk = QCheckBox("Show password")
+        self.show_chk.toggled.connect(
+            lambda checked: self.password_input.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        layout.addWidget(self.show_chk)
+
+        self.error_label = QLabel()
+        self.error_label.setWordWrap(True)
+        self.error_label.setVisible(False)
+        self.error_label.setStyleSheet(
+            f"background: {BRAND_YELLOW_TINT}; border: 1px solid {BRAND_YELLOW_BORDER}; "
+            f"border-radius: 7px; padding: 7px 10px; color: {BRAND_YELLOW}; font-size: 12px;"
+        )
+        layout.addWidget(self.error_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.cancel_btn = QPushButton(cancel_label)
+        self.cancel_btn.setProperty("secondary", "true")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.unlock_btn = QPushButton(" Unlock")
+        self.unlock_btn.setIcon(qta.icon("fa5s.lock-open", color="#090909"))
+        self.unlock_btn.setDefault(True)
+        self.unlock_btn.clicked.connect(self._attempt_unlock)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.unlock_btn)
+        layout.addLayout(btn_row)
+
+        self.password_input.setFocus()
+
+    def _set_error(self, message: str) -> None:
+        self.error_label.setText(message)
+        self.error_label.setVisible(True)
+
+    def _tick_cooldown(self) -> None:
+        self._cooldown_remaining -= 1
+        if self._cooldown_remaining <= 0:
+            self._cooldown_timer.stop()
+            self.unlock_btn.setEnabled(True)
+            self.password_input.setEnabled(True)
+            self.password_input.setFocus()
+            self._set_error("You can try unlocking again.")
+        else:
+            self._set_error(
+                f"Too many failed attempts. Wait {self._cooldown_remaining}s..."
+            )
+
+    def _attempt_unlock(self) -> None:
+        if self._cooldown_remaining > 0:
+            return
+        password = self.password_input.text()
+        if not password:
+            self._set_error("Enter your password or PIN.")
+            self.password_input.setFocus()
+            return
+        try:
+            ok, key = self._verify_fn(password)
+        except Exception as exc:  # noqa: BLE001
+            self._set_error(str(exc))
+            return
+
+        if ok:
+            self.cipher_key = key
+            self.accept()
+            return
+
+        self._failed_attempts += 1
+        self.password_input.clear()
+        self.password_input.setFocus()
+        if self._failed_attempts >= 5:
+            self._cooldown_remaining = 5
+            self.unlock_btn.setEnabled(False)
+            self.password_input.setEnabled(False)
+            self._set_error("Too many failed attempts. Wait 5s...")
+            self._cooldown_timer.start()
+        else:
+            self._set_error("Incorrect password or PIN. Please try again.")
+
+
+class SecurityDialog(QDialog):
+    """Dialog to enable, update, or disable local app lock and encryption."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        lock_enabled: bool,
+        encrypt_at_rest: bool = True,
+        verify_fn: Callable[[str], tuple[bool, bytes | None]] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Security & App Lock")
+        self.setMinimumWidth(460)
+        self._lock_enabled = lock_enabled
+        self._verify_fn = verify_fn or verify_password
+        self._action = "enable"
+        self._encryption_available = is_encryption_available()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(14)
+
+        status_text = (
+            "App Lock is currently enabled."
+            if lock_enabled
+            else "Protect your ledger with a local password or PIN at startup."
+        )
+        status_lbl = QLabel(status_text)
+        status_lbl.setWordWrap(True)
+        status_lbl.setStyleSheet(
+            f"color: {BRAND_YELLOW if lock_enabled else TEXT_SECONDARY}; "
+            f"font-size: 12.5px; font-weight: {'600' if lock_enabled else '400'};"
+        )
+        layout.addWidget(status_lbl)
+
+        form = QFormLayout()
+        form.setSpacing(11)
+
+        self.current_input = QLineEdit()
+        self.current_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.current_input.setPlaceholderText("Current password or PIN")
+        if lock_enabled:
+            form.addRow("Current Password:", self.current_input)
+
+        self.new_input = QLineEdit()
+        self.new_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.new_input.setPlaceholderText(f"At least {MIN_PASSWORD_LENGTH} characters")
+        form.addRow(
+            "New Password:" if lock_enabled else "Password / PIN:",
+            self.new_input,
+        )
+
+        self.confirm_input = QLineEdit()
+        self.confirm_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.confirm_input.setPlaceholderText("Re-enter password or PIN")
+        form.addRow("Confirm Password:", self.confirm_input)
+
+        layout.addLayout(form)
+
+        self.encrypt_chk = QCheckBox(
+            "Encrypt ledger, settings, backups, and AI key at rest"
+        )
+        if self._encryption_available:
+            self.encrypt_chk.setChecked(encrypt_at_rest if lock_enabled else True)
+            self.encrypt_chk.setToolTip(
+                "Uses authenticated Fernet encryption with a scrypt-derived key."
+            )
+        else:
+            self.encrypt_chk.setChecked(False)
+            self.encrypt_chk.setEnabled(False)
+            self.encrypt_chk.setToolTip(
+                "Install the 'cryptography' package (pip install -r requirements.txt) to enable at-rest encryption."
+            )
+        layout.addWidget(self.encrypt_chk)
+
+        if not self._encryption_available:
+            crypto_note = QLabel(
+                "At-rest encryption requires the 'cryptography' package. "
+                "App Lock will still require your password at startup."
+            )
+            crypto_note.setWordWrap(True)
+            crypto_note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
+            layout.addWidget(crypto_note)
+
+        recovery_note = QLabel(
+            "There is no password reset. Keep a backup of your data: if "
+            "security.json is lost, encrypted files cannot be opened."
+        )
+        recovery_note.setWordWrap(True)
+        recovery_note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
+        layout.addWidget(recovery_note)
+
+        btn_row = QHBoxLayout()
+        if lock_enabled:
+            self.disable_btn = QPushButton("Disable App Lock")
+            self.disable_btn.setProperty("danger", "true")
+            self.disable_btn.clicked.connect(self._on_disable)
+            btn_row.addWidget(self.disable_btn)
+        btn_row.addStretch()
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setProperty("secondary", "true")
+        cancel_btn.clicked.connect(self.reject)
+        save_label = "Update Password" if lock_enabled else "Enable App Lock"
+        self.save_btn = QPushButton(save_label)
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(self.save_btn)
+        layout.addLayout(btn_row)
+
+    def _on_save(self) -> None:
+        if self._lock_enabled:
+            current = self.current_input.text()
+            ok, _ = self._verify_fn(current)
+            if not ok:
+                QMessageBox.warning(
+                    self, "Incorrect Password", "Current password or PIN is incorrect."
+                )
+                self.current_input.setFocus()
+                self.current_input.selectAll()
+                return
+
+        new_pw = self.new_input.text()
+        if len(new_pw) < MIN_PASSWORD_LENGTH:
+            QMessageBox.warning(
+                self,
+                "Password Too Short",
+                f"Password/PIN must be at least {MIN_PASSWORD_LENGTH} characters.",
+            )
+            self.new_input.setFocus()
+            return
+        if new_pw != self.confirm_input.text():
+            QMessageBox.warning(
+                self, "Mismatch", "New password and confirmation do not match."
+            )
+            self.confirm_input.setFocus()
+            self.confirm_input.selectAll()
+            return
+
+        self._action = "change" if self._lock_enabled else "enable"
+        self.accept()
+
+    def _on_disable(self) -> None:
+        current = self.current_input.text()
+        ok, _ = self._verify_fn(current)
+        if not ok:
+            QMessageBox.warning(
+                self, "Incorrect Password", "Enter your current password or PIN to disable App Lock."
+            )
+            self.current_input.setFocus()
+            self.current_input.selectAll()
+            return
+        self._action = "disable"
+        self.accept()
+
+    def values(self) -> dict[str, Any]:
+        """Return the requested security action and credentials."""
+        return {
+            "action": self._action,
+            "current_password": self.current_input.text(),
+            "new_password": self.new_input.text(),
+            "encrypt_at_rest": self.encrypt_chk.isChecked(),
         }

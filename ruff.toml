@@ -1,0 +1,5 @@
+[lint]
+# BLE001 makes every broad `except Exception` deliberate: annotate the handler
+# with a reason and `# noqa: BLE001`, or catch a narrower exception.
+# RUF100 removes `# noqa` comments that no longer suppress anything.
+extend-select = ["BLE001", "RUF100"]

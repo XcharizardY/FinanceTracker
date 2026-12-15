@@ -220,4 +220,8 @@ __marimo__/
 
 # Local secrets and user preferences
 ai_config.json
+security.json
+data/*.csv
 data/settings.json
+data/security.json
+data/backups/

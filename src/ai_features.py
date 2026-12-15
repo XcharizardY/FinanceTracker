@@ -1,30 +1,71 @@
-"""AI features module with OpenAI integration and an offline statistical engine."""
+"""AI features module with Gemini API integration and an offline statistical engine."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
 import pandas as pd
-from openai import OpenAI
 
-SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(SRC_DIR)
-CONFIG_PATH = os.path.join(PROJECT_ROOT, "ai_config.json")
+from models import (
+    AI_CONFIG_PATH,
+    LEGACY_AI_CONFIG_PATH,
+    TRANSFER_CATEGORY,
+    normalize_base_url,
+    to_cents,
+)
+from security import read_protected_bytes, write_protected_bytes
 
-DEFAULT_MODEL = "gpt-4o-mini"
-FALLBACK_MODELS = ["gpt-4o-mini", "gpt-3.5-turbo"]
+CONFIG_PATH = AI_CONFIG_PATH
+_SESSION_CIPHER_KEY: bytes | None = None
+
+
+def set_session_key(cipher_key: bytes | None) -> None:
+    """Set or clear the in-memory key used to read/write encrypted AI config."""
+    global _SESSION_CIPHER_KEY
+    _SESSION_CIPHER_KEY = cipher_key
+
+DEFAULT_MODEL = "gemini-3.6-flash"
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 REQUEST_TIMEOUT_SEC = 15
 MAX_RETRIES = 0
 
+
+@dataclass
+class AIConfigLoadResult:
+    """Outcome of loading ai_config.json, including corrupt-file details."""
+
+    config: dict[str, Any]
+    error: str | None = None
+    source_path: str = ""
+
 _KEYWORD_MAP: dict[str, list[str]] = {
-    "Salary": ["pay", "salary", "payroll", "stipend", "bonus", "wage", "paycheck"],
+    "Salary": ["paycheck", "salary", "payroll", "stipend", "bonus", "wage", "direct deposit"],
     "Freelance": ["freelance", "client", "invoice", "contract", "consulting", "gig"],
-    "Investment": ["dividend", "interest", "stock", "etf", "crypto", "yield", "bond"],
+    "Investment": ["dividend", "interest", "stock", "etf", "crypto", "yield", "bond", "brokerage"],
     "Food": [
+        "uber eats",
+        "ubereats",
+        "doordash",
+        "grubhub",
+        "fast food",
+        "ice cream",
+        "whole foods",
+        "trader joe",
         "grocer",
+        "supermarket",
+        "starbucks",
+        "chipotle",
+        "mcdonald",
+        "subway",
         "lunch",
         "dinner",
         "breakfast",
@@ -34,34 +75,38 @@ _KEYWORD_MAP: dict[str, list[str]] = {
         "snack",
         "burger",
         "pizza",
-        "subway",
         "bakery",
-        "fast food",
-        "supermarket",
-        "ubereats",
-        "doordash",
-        "ice cream",
     ],
     "Transport": [
-        "gas",
-        "fuel",
+        "subway pass",
+        "subway ticket",
+        "subway fare",
+        "subway card",
+        "parking",
+        "flight",
+        "airline",
+        "transit",
+        "metro",
+        "train",
         "uber",
         "lyft",
         "taxi",
+        "fuel",
+        "gas",
         "bus",
-        "metro",
-        "subway",
-        "parking",
-        "flight",
-        "train",
         "toll",
-        "transit",
     ],
     "Entertainment": [
+        "streaming",
+        "playstation",
+        "nintendo",
+        "xbox",
         "movie",
         "cinema",
         "netflix",
         "spotify",
+        "hulu",
+        "disney",
         "steam",
         "game",
         "dlc",
@@ -69,7 +114,6 @@ _KEYWORD_MAP: dict[str, list[str]] = {
         "concert",
         "arcade",
         "bowling",
-        "streaming",
         "music",
     ],
     "Bills": [
@@ -80,25 +124,33 @@ _KEYWORD_MAP: dict[str, list[str]] = {
         "rent",
         "utility",
         "phone",
+        "verizon",
+        "comcast",
         "bill",
         "subscription",
         "insurance",
         "mortgage",
     ],
     "Shopping": [
+        "electronics",
+        "accessory",
         "amazon",
+        "walmart",
+        "target",
+        "costco",
         "clothes",
         "shoes",
         "shopping",
-        "electronics",
-        "accessory",
         "store",
         "mall",
         "apparel",
     ],
     "Health": [
         "pharmacy",
+        "walgreens",
+        "cvs",
         "doctor",
+        "dentist",
         "clinic",
         "hospital",
         "gym",
@@ -109,26 +161,133 @@ _KEYWORD_MAP: dict[str, list[str]] = {
     ],
 }
 
+_CHAT_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "all",
+        "am",
+        "and",
+        "are",
+        "at",
+        "average",
+        "avg",
+        "balance",
+        "biggest",
+        "by",
+        "cost",
+        "did",
+        "do",
+        "earn",
+        "earned",
+        "expense",
+        "expenses",
+        "for",
+        "from",
+        "get",
+        "highest",
+        "how",
+        "i",
+        "in",
+        "income",
+        "is",
+        "largest",
+        "last",
+        "latest",
+        "made",
+        "many",
+        "me",
+        "month",
+        "monthly",
+        "most",
+        "much",
+        "my",
+        "net",
+        "of",
+        "on",
+        "or",
+        "rate",
+        "salary",
+        "save",
+        "saving",
+        "savings",
+        "show",
+        "spend",
+        "spending",
+        "spent",
+        "summary",
+        "the",
+        "this",
+        "to",
+        "top",
+        "total",
+        "transaction",
+        "transactions",
+        "transfer",
+        "transfers",
+        "trend",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "with",
+    }
+)
+
 
 # ------------------------------------------------------------------
 # Configuration & API helpers
 # ------------------------------------------------------------------
 
 
-def _load_config() -> dict[str, Any]:
-    if not os.path.exists(CONFIG_PATH):
-        return {}
+def _migrate_legacy_config() -> None:
+    """Copy the old project-root AI config once, when it exists."""
+    if os.path.exists(CONFIG_PATH) or not os.path.exists(LEGACY_AI_CONFIG_PATH):
+        return
     try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as file:
-            data = json.load(file)
-        return data if isinstance(data, dict) else {}
-    except Exception:  # noqa: BLE001 - bad config must not block startup
-        return {}
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        shutil.copy2(LEGACY_AI_CONFIG_PATH, CONFIG_PATH)
+    except OSError:
+        pass
 
 
-def load_ai_config() -> dict[str, str]:
+def _read_config(
+    path: str, cipher_key: bytes | None = None
+) -> tuple[dict[str, Any], str | None]:
+    """Read AI config, returning an error string instead of raising."""
+    if not os.path.exists(path):
+        return {}, None
+    effective_key = _SESSION_CIPHER_KEY if cipher_key is None else cipher_key
+    try:
+        raw_bytes = read_protected_bytes(path, effective_key)
+        data = json.loads(raw_bytes.decode("utf-8-sig"))
+        if not isinstance(data, dict):
+            raise TypeError("AI config must contain a JSON object.")
+        return data, None
+    except Exception as exc:  # noqa: BLE001 - caller preserves the file
+        return {}, f"{type(exc).__name__}: {exc}"
+
+
+def _load_config() -> dict[str, Any]:
+    _migrate_legacy_config()
+    data, _ = _read_config(CONFIG_PATH)
+    return data
+
+
+def load_ai_config_with_report(
+    cipher_key: bytes | None = None,
+) -> AIConfigLoadResult:
+    """Load raw AI configuration and report an unreadable file."""
+    _migrate_legacy_config()
+    data, error = _read_config(CONFIG_PATH, cipher_key=cipher_key)
+    return AIConfigLoadResult(data, error, CONFIG_PATH)
+
+
+def load_ai_config(cipher_key: bytes | None = None) -> dict[str, str]:
     """Return effective AI configuration values for display in settings UI."""
-    cfg = _load_config()
+    _migrate_legacy_config()
+    cfg, _ = _read_config(CONFIG_PATH, cipher_key=cipher_key)
     return {
         "api_key": str(cfg.get("api_key", "")).strip(),
         "model": str(cfg.get("model") or DEFAULT_MODEL).strip(),
@@ -136,16 +295,35 @@ def load_ai_config() -> dict[str, str]:
     }
 
 
-def save_ai_config(api_key: str, model: str, base_url: str = "") -> None:
-    """Persist AI settings to ``ai_config.json`` and clear cached clients."""
+def save_ai_config(
+    api_key: str,
+    model: str,
+    base_url: str = "",
+    cipher_key: bytes | None = None,
+) -> None:
+    """Persist AI settings to ``ai_config.json`` and clear cached clients.
+
+    The custom base URL is validated first so an invalid value can never make
+    the API key fall back to the default Gemini endpoint by accident.
+    """
     payload: dict[str, str] = {"model": model.strip() or DEFAULT_MODEL}
     if api_key.strip():
         payload["api_key"] = api_key.strip()
-    if base_url.strip():
-        payload["base_url"] = base_url.strip()
+    normalized_url = normalize_base_url(base_url)
+    if normalized_url:
+        payload["base_url"] = normalized_url
 
-    with open(CONFIG_PATH, "w", encoding="utf-8") as file:
-        json.dump(payload, file, indent=2)
+    effective_key = _SESSION_CIPHER_KEY if cipher_key is None else cipher_key
+    write_protected_bytes(
+        CONFIG_PATH,
+        json.dumps(payload, indent=2).encode("utf-8"),
+        effective_key,
+    )
+    if os.name != "nt":
+        try:
+            os.chmod(CONFIG_PATH, 0o600)
+        except OSError:
+            pass
     _get_client_cached.cache_clear()
 
 
@@ -155,23 +333,26 @@ def _is_valid_key(api_key: str, base_url: str | None) -> bool:
         return False
     if base_url:
         return True
-    return key.startswith("sk-")
+    if key.startswith("sk-"):
+        return False
+    return key.startswith("AIza") or len(key) >= 16
 
 
 def _get_base_url() -> str | None:
     config = _load_config()
-    base_url = os.getenv("OPENAI_BASE_URL") or config.get("base_url")
-    if base_url:
-        base_url = str(base_url).strip()
-    if base_url and not base_url.startswith(("http://", "https://")):
+    base_url = os.getenv("GEMINI_BASE_URL") or config.get("base_url")
+    if not base_url:
         return None
-    return base_url or None
+    return normalize_base_url(str(base_url)) or None
 
 
 def _get_api_key() -> str | None:
     config = _load_config()
-    base_url = _get_base_url()
-    env_key = os.getenv("OPENAI_API_KEY")
+    try:
+        base_url = _get_base_url()
+    except ValueError:
+        return None
+    env_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     cfg_key = config.get("api_key")
 
     if env_key and _is_valid_key(env_key, base_url):
@@ -183,11 +364,18 @@ def _get_api_key() -> str | None:
 
 def _get_model() -> str:
     config = _load_config()
-    return str(os.getenv("OPENAI_MODEL") or config.get("model") or DEFAULT_MODEL).strip()
+    model = str(os.getenv("GEMINI_MODEL") or config.get("model") or DEFAULT_MODEL).strip()
+    if not model:
+        return DEFAULT_MODEL
+    return model
 
 
 def get_ai_status() -> tuple[bool, str]:
     """Return ``(is_online_configured, status_label)``."""
+    try:
+        _get_base_url()
+    except ValueError:
+        return False, "Offline (invalid base URL)"
     api_key = _get_api_key()
     model = _get_model()
     if api_key:
@@ -196,56 +384,169 @@ def get_ai_status() -> tuple[bool, str]:
 
 
 @lru_cache(maxsize=4)
-def _get_client_cached(api_key: str, base_url: str | None) -> OpenAI:
-    kwargs: dict[str, Any] = {
-        "api_key": api_key,
-        "timeout": REQUEST_TIMEOUT_SEC,
-        "max_retries": MAX_RETRIES,
-    }
+def _get_client_cached(api_key: str, base_url: str | None) -> Any:
+    from google import genai
+    from google.genai import types
+
+    http_options = types.HttpOptions(timeout=REQUEST_TIMEOUT_SEC * 1000)
     if base_url:
-        kwargs["base_url"] = base_url
-    return OpenAI(**kwargs)
+        http_options = types.HttpOptions(
+            base_url=base_url, timeout=REQUEST_TIMEOUT_SEC * 1000
+        )
+    return genai.Client(api_key=api_key, http_options=http_options)
 
 
 def _extract_text(response: Any) -> str:
-    if hasattr(response, "choices"):
+    if isinstance(response, dict):
         try:
-            content = response.choices[0].message.content
-            return str(content or "")
-        except Exception:  # noqa: BLE001, S110 - malformed response is not fatal
-            pass
+            parts = response["candidates"][0]["content"]["parts"]
+            return "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
+        except Exception:  # noqa: BLE001
+            return ""
+    text = getattr(response, "text", None)
+    if text:
+        return str(text)
+    if hasattr(response, "candidates"):
+        try:
+            parts = response.candidates[0].content.parts
+            return "".join(str(getattr(part, "text", "") or "") for part in parts)
+        except Exception:  # noqa: BLE001 - malformed SDK response
+            return ""
     return ""
+
+
+def _split_messages(
+    messages: list[dict[str, str]],
+) -> tuple[str, list[tuple[str, str]]]:
+    """Convert chat messages into Gemini system instruction and ``(role, text)`` turns."""
+    system_parts = [
+        str(m.get("content", "")).strip()
+        for m in messages
+        if m.get("role") == "system" and str(m.get("content", "")).strip()
+    ]
+    turns: list[tuple[str, str]] = []
+    for m in messages:
+        role = m.get("role")
+        content = str(m.get("content", "")).strip()
+        if role in ("user", "assistant") and content:
+            turns.append(("model" if role == "assistant" else "user", content))
+    return "\n\n".join(system_parts), turns
+
+
+def _generate_with_sdk(
+    client: Any,
+    model: str,
+    system_instruction: str,
+    turns: list[tuple[str, str]],
+) -> str:
+    from google.genai import types
+
+    contents = [
+        types.Content(role=role, parts=[types.Part.from_text(text=text)])
+        for role, text in turns
+    ]
+    config = (
+        types.GenerateContentConfig(system_instruction=system_instruction)
+        if system_instruction
+        else None
+    )
+    res = client.models.generate_content(model=model, contents=contents, config=config)
+    return _extract_text(res).strip()
+
+
+def _generate_with_rest(
+    api_key: str,
+    base_url: str | None,
+    model: str,
+    system_instruction: str,
+    turns: list[tuple[str, str]],
+) -> str:
+    root = (base_url or GEMINI_API_BASE).rstrip("/")
+    if root.endswith(("/v1beta", "/v1")):
+        url = f"{root}/models/{model}:generateContent"
+    else:
+        url = f"{root}/v1beta/models/{model}:generateContent"
+
+    payload: dict[str, Any] = {
+        "contents": [{"role": role, "parts": [{"text": text}]} for role, text in turns]
+    }
+    if system_instruction:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        raise RuntimeError(f"HTTP {exc.code}: {detail or exc.reason}") from exc
+    return _extract_text(data).strip()
 
 
 def _call_chat_completion(
     messages: list[dict[str, str]],
 ) -> tuple[str | None, str | None]:
-    """Call OpenAI chat completions with model fallback.
+    """Call Gemini generateContent with model fallback.
 
     Returns ``(text_or_none, warning_note_or_none)``.
     """
+    try:
+        base_url = _get_base_url()
+    except ValueError as exc:
+        return None, f"{exc} — using offline analytics."
     api_key = _get_api_key()
     if not api_key:
         return None, None
 
-    client = _get_client_cached(api_key, _get_base_url())
+    client = None
+    try:
+        client = _get_client_cached(api_key, base_url)
+    except ImportError:
+        client = None
+    except Exception as exc:  # noqa: BLE001 - offline mode must still work
+        return None, f"Online AI unavailable ({exc}) — using offline analytics."
+
+    system_instruction, turns = _split_messages(messages)
+    if not turns:
+        return None, None
+
     primary_model = _get_model()
     candidates = [primary_model] + [m for m in FALLBACK_MODELS if m != primary_model]
 
     last_error: Exception | None = None
     for idx, model in enumerate(candidates):
         try:
-            res = client.chat.completions.create(model=model, messages=messages)
-            text = _extract_text(res).strip()
+            if client is not None:
+                text = _generate_with_sdk(client, model, system_instruction, turns)
+            else:
+                text = _generate_with_rest(
+                    api_key, base_url, model, system_instruction, turns
+                )
             if text:
                 return text, None
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             err_msg = str(exc).lower()
-            if "429" in err_msg or "quota" in err_msg or "insufficient_quota" in err_msg:
+            if (
+                "429" in err_msg
+                or "quota" in err_msg
+                or "resource_exhausted" in err_msg
+            ):
                 return None, "API quota exceeded — switched to offline analytics."
             # Only retry fallback models if the error looks model-specific
-            if idx == 0 and ("model" in err_msg or "404" in err_msg):
+            if idx == 0 and ("model" in err_msg or "404" in err_msg or "not_found" in err_msg):
                 continue
             return None, f"API unavailable ({exc}) — using offline analytics."
 
@@ -357,11 +658,20 @@ def _with_notice(body: str, warning: str | None) -> str:
 # ------------------------------------------------------------------
 
 
+def _keyword_matches(keyword: str, text: str) -> bool:
+    """Match a keyword at a word start so short tokens do not false-positive inside words."""
+    return bool(re.search(rf"\b{re.escape(keyword)}", text))
+
+
 def suggest_category(description: str, categories: list[str]) -> str | None:
     """Suggest the best matching category for a transaction description."""
     if not description or not categories:
         return None
-    categories_clean = [str(c).strip() for c in categories if str(c).strip()]
+    categories_clean = [
+        str(c).strip()
+        for c in categories
+        if str(c).strip() and str(c).strip() != TRANSFER_CATEGORY
+    ]
     if not categories_clean:
         return None
 
@@ -378,13 +688,21 @@ def suggest_category(description: str, categories: list[str]) -> str | None:
 
     desc_lower = description.lower()
     cat_by_lower = {c.lower(): c for c in categories_clean}
+    best_cat: str | None = None
+    best_len = 0
     for cat_key, keywords in _KEYWORD_MAP.items():
         matched_cat = cat_by_lower.get(cat_key.lower())
-        if matched_cat and any(k in desc_lower for k in keywords):
-            return matched_cat
+        if not matched_cat:
+            continue
+        for keyword in keywords:
+            if _keyword_matches(keyword, desc_lower) and len(keyword) > best_len:
+                best_cat = matched_cat
+                best_len = len(keyword)
+    if best_cat is not None:
+        return best_cat
 
     for cat in categories_clean:
-        if cat.lower() in desc_lower:
+        if _keyword_matches(cat.lower(), desc_lower):
             return cat
 
     return cat_by_lower.get("other", categories_clean[0])
@@ -434,7 +752,7 @@ def analyze_spending(df: pd.DataFrame) -> str:
         lines.append(f"• Top Expense Categories: {', '.join(top_parts)}.")
 
         avg_exp = float(expenses["Amount"].mean())
-        biggest = expenses.loc[expenses["Amount"].idxmax()]
+        biggest = expenses.iloc[int(expenses["Amount"].to_numpy().argmax())]
         lines.append(
             f"• Typical vs Largest Expense: Average ${avg_exp:,.2f}; "
             f"largest was ${float(biggest['Amount']):,.2f} in {biggest['Category']} "
@@ -499,18 +817,20 @@ def budget_advice(df: pd.DataFrame, budgets: dict[str, float]) -> str:
     lines = [f"[Offline Budget Evaluation — Latest Month: {latest_month}]\n"]
     over_count = 0
     for cat, raw_limit in (budgets or {}).items():
-        limit = float(raw_limit)
-        if limit <= 0:
+        limit_cents = to_cents(raw_limit)
+        if limit_cents <= 0:
             continue
-        spent = float(spent_by_cat.get(cat, 0.0))
-        pct = spent / limit * 100.0
-        if spent > limit:
-            status = f"OVER BUDGET by ${spent - limit:,.2f}"
+        spent_cents = to_cents(spent_by_cat.get(cat, 0.0))
+        limit = limit_cents / 100.0
+        spent = spent_cents / 100.0
+        pct = spent_cents / limit_cents * 100.0
+        if spent_cents > limit_cents:
+            status = f"OVER BUDGET by ${(spent_cents - limit_cents) / 100.0:,.2f}"
             over_count += 1
         elif pct >= 85.0:
             status = f"Near limit ({pct:.0f}%)"
         else:
-            status = f"On track (${limit - spent:,.2f} left)"
+            status = f"On track (${(limit_cents - spent_cents) / 100.0:,.2f} left)"
         lines.append(f"• {cat}: ${spent:,.2f} / ${limit:,.2f} — {status}")
 
     unbudgeted = sorted(set(spent_by_cat.keys()) - set((budgets or {}).keys()))
@@ -525,6 +845,31 @@ def budget_advice(df: pd.DataFrame, budgets: dict[str, float]) -> str:
         lines.append(f"\nTip: All budgeted categories are within target for {latest_month}.")
 
     return _with_notice("\n".join(lines), warning)
+
+
+def _resolve_chat_scope(
+    work: pd.DataFrame, q_lower: str
+) -> tuple[pd.DataFrame, str | None, str | None]:
+    """Scope offline chat queries when the user asks about a specific month."""
+    months = sorted(work["Date"].dt.to_period("M").astype(str).unique().tolist())
+    if not months:
+        return work, None, None
+
+    explicit = re.search(r"\b(20\d{2}-(?:0[1-9]|1[0-2]))\b", q_lower)
+    if explicit:
+        month = explicit.group(1)
+        scoped = work[work["Date"].dt.to_period("M").astype(str) == month]
+        return scoped, month, (f"No transactions found for {month}." if scoped.empty else None)
+
+    if any(phrase in q_lower for phrase in ("this month", "current month", "latest month")):
+        month = months[-1]
+        return work[work["Date"].dt.to_period("M").astype(str) == month], month, None
+
+    if "last month" in q_lower or "previous month" in q_lower:
+        month = months[-2] if len(months) >= 2 else months[-1]
+        return work[work["Date"].dt.to_period("M").astype(str) == month], month, None
+
+    return work, None, None
 
 
 def chat_assistant(
@@ -542,7 +887,7 @@ def chat_assistant(
         {
             "role": "system",
             "content": (
-                "You are Finance Tracker Pro's assistant. Answer concisely and accurately "
+                "You are Finance Tracker's assistant. Answer concisely and accurately "
                 "using ONLY the financial data provided below.\n\n"
                 f"{summary}"
             ),
@@ -565,46 +910,95 @@ def chat_assistant(
         return _with_notice("There are no transactions recorded yet.", warning)
 
     q_lower = clean_q.lower()
-    expenses = work[work["Type"] == "Expense"]
-    income = work[work["Type"] == "Income"]
+    scoped, scope_label, empty_scope_msg = _resolve_chat_scope(work, q_lower)
+    if empty_scope_msg:
+        return _with_notice(empty_scope_msg, warning)
+    scope_prefix = f"[{scope_label}] " if scope_label else ""
+
+    expenses = scoped[scoped["Type"] == "Expense"]
+    income = scoped[scoped["Type"] == "Income"]
     total_in = float(income["Amount"].sum())
     total_out = float(expenses["Amount"].sum())
     net = total_in - total_out
 
     # Match specific category mentioned in the question
-    all_cats = [str(c) for c in work["Category"].dropna().unique()]
+    all_cats = [str(c) for c in scoped["Category"].dropna().unique() if str(c) != TRANSFER_CATEGORY]
     matched_cats = [c for c in all_cats if c.lower() in q_lower]
     if matched_cats:
         parts = []
         for cat in matched_cats:
-            sub = work[work["Category"] == cat]
+            sub = scoped[scoped["Category"] == cat]
             cat_in = float(sub.loc[sub["Type"] == "Income", "Amount"].sum())
             cat_out = float(sub.loc[sub["Type"] == "Expense", "Amount"].sum())
             parts.append(
-                f"{cat}: {len(sub)} transactions — Expenses ${cat_out:,.2f}, Income ${cat_in:,.2f}"
+                f"{scope_prefix}{cat}: {len(sub)} transactions — Expenses ${cat_out:,.2f}, Income ${cat_in:,.2f}"
             )
         return _with_notice("\n".join(parts), warning)
 
     # Match specific account mentioned in the question
-    all_accs = [str(a) for a in work["Account"].dropna().unique()]
-    matched_accs = [a for a in all_accs if a.lower() in q_lower]
+    all_accs = {str(a) for a in scoped["Account"].dropna().unique() if str(a).strip()}
+    if "Transfer To" in scoped.columns:
+        all_accs.update(
+            str(a)
+            for a in scoped.loc[scoped["Type"] == TRANSFER_CATEGORY, "Transfer To"].dropna().unique()
+            if str(a).strip()
+        )
+    matched_accs = [a for a in sorted(all_accs) if a.lower() in q_lower]
     if matched_accs:
         parts = []
         for acc in matched_accs:
-            sub = work[work["Account"] == acc]
+            sub = scoped[scoped["Account"] == acc]
             acc_in = float(sub.loc[sub["Type"] == "Income", "Amount"].sum())
             acc_out = float(sub.loc[sub["Type"] == "Expense", "Amount"].sum())
+            t_out = float(sub.loc[sub["Type"] == TRANSFER_CATEGORY, "Amount"].sum())
+            t_in = 0.0
+            if "Transfer To" in scoped.columns:
+                t_in = float(
+                    scoped.loc[
+                        (scoped["Type"] == TRANSFER_CATEGORY) & (scoped["Transfer To"] == acc),
+                        "Amount",
+                    ].sum()
+                )
+            tx_count = int(
+                (scoped["Account"] == acc).sum()
+                + (
+                    ((scoped["Type"] == TRANSFER_CATEGORY) & (scoped["Transfer To"] == acc)).sum()
+                    if "Transfer To" in scoped.columns
+                    else 0
+                )
+            )
+            transfer_note = (
+                f", Transfers +${t_in:,.2f} / -${t_out:,.2f}"
+                if (t_in > 0 or t_out > 0)
+                else ""
+            )
             parts.append(
-                f"{acc}: {len(sub)} transactions — Income ${acc_in:,.2f}, Expenses ${acc_out:,.2f}, Net ${acc_in - acc_out:,.2f}"
+                f"{scope_prefix}{acc}: {tx_count} transactions — Income ${acc_in:,.2f}, "
+                f"Expenses ${acc_out:,.2f}, Net ${acc_in - acc_out:,.2f}{transfer_note}"
             )
         return _with_notice("\n".join(parts), warning)
 
+    if "transfer" in q_lower:
+        transfers = scoped[scoped["Type"] == TRANSFER_CATEGORY]
+        if transfers.empty:
+            return _with_notice(f"{scope_prefix}No transfers recorded.", warning)
+        total_moved = float(transfers["Amount"].sum())
+        lines = [
+            f"{scope_prefix}Transfers: {len(transfers)} transaction(s), total moved ${total_moved:,.2f}."
+        ]
+        for _, row in transfers.sort_values("Date", ascending=False).head(5).iterrows():
+            dest = row.get("Transfer To", "") or "?"
+            lines.append(
+                f"• {row['Date'].strftime('%Y-%m-%d')} | {row['Account']} → {dest} | ${float(row['Amount']):,.2f}"
+            )
+        return _with_notice("\n".join(lines), warning)
+
     if any(word in q_lower for word in ("top", "biggest", "largest", "highest", "most")):
         if expenses.empty:
-            return _with_notice("No expenses recorded yet.", warning)
+            return _with_notice(f"{scope_prefix}No expenses recorded yet.", warning)
         top_cats = expenses.groupby("Category")["Amount"].sum().sort_values(ascending=False).head(3)
         top_tx = expenses.sort_values("Amount", ascending=False).head(3)
-        lines = ["Top expense categories:"]
+        lines = [f"{scope_prefix}Top expense categories:"]
         lines.extend(f"• {cat}: ${float(amt):,.2f}" for cat, amt in top_cats.items())
         lines.append("\nLargest single expenses:")
         for _, row in top_tx.iterrows():
@@ -613,7 +1007,7 @@ def chat_assistant(
             )
         return _with_notice("\n".join(lines), warning)
 
-    if any(word in q_lower for word in ("month", "monthly", "trend")):
+    if any(word in q_lower for word in ("month", "monthly", "trend")) and not scope_label:
         monthly = (
             work.assign(Month=work["Date"].dt.to_period("M").astype(str))
             .groupby(["Month", "Type"])["Amount"]
@@ -627,10 +1021,36 @@ def chat_assistant(
             lines.append(f"• {month}: Income ${inc:,.2f}, Expenses ${exp:,.2f}, Net ${inc - exp:,.2f}")
         return _with_notice("\n".join(lines), warning)
 
+    # Search descriptions for specific merchants/keywords when no category or account matched
+    query_tokens = [
+        tok
+        for tok in re.findall(r"[a-z0-9]{2,}", q_lower)
+        if tok not in _CHAT_STOPWORDS and not re.fullmatch(r"20\d{2}|0?\d|1[0-2]", tok)
+    ]
+    if query_tokens and "Description" in scoped.columns:
+        desc_series = scoped["Description"].fillna("").astype(str).str.lower()
+        for tok in sorted(query_tokens, key=len, reverse=True):
+            matches = scoped[desc_series.str.contains(tok, regex=False)]
+            if not matches.empty:
+                m_in = float(matches.loc[matches["Type"] == "Income", "Amount"].sum())
+                m_out = float(matches.loc[matches["Type"] == "Expense", "Amount"].sum())
+                lines = [
+                    (
+                        f"{scope_prefix}Matching '{tok}': {len(matches)} transaction(s) — "
+                        f"Expenses ${m_out:,.2f}, Income ${m_in:,.2f}"
+                    )
+                ]
+                for _, row in matches.sort_values("Date", ascending=False).head(5).iterrows():
+                    lines.append(
+                        f"• {row['Date'].strftime('%Y-%m-%d')} | {row['Category']} | "
+                        f"${float(row['Amount']):,.2f} | {row.get('Description', '')}"
+                    )
+                return _with_notice("\n".join(lines), warning)
+
     if any(word in q_lower for word in ("save", "saving", "rate", "net", "balance")):
         rate = (net / total_in * 100.0) if total_in > 0 else 0.0
         return _with_notice(
-            f"Net balance across {len(work)} transactions is ${net:,.2f} "
+            f"{scope_prefix}Net balance across {len(scoped)} transactions is ${net:,.2f} "
             f"(Income ${total_in:,.2f} minus Expenses ${total_out:,.2f}; savings rate {rate:.1f}%).",
             warning,
         )
@@ -638,26 +1058,26 @@ def chat_assistant(
     if any(word in q_lower for word in ("spent", "spend", "expense", "cost")):
         avg = float(expenses["Amount"].mean()) if not expenses.empty else 0.0
         return _with_notice(
-            f"Total recorded expenses: ${total_out:,.2f} across {len(expenses)} transactions (avg ${avg:,.2f}).",
+            f"{scope_prefix}Total recorded expenses: ${total_out:,.2f} across {len(expenses)} transactions (avg ${avg:,.2f}).",
             warning,
         )
 
     if any(word in q_lower for word in ("earn", "income", "salary", "made")):
         return _with_notice(
-            f"Total recorded income: ${total_in:,.2f} across {len(income)} transactions.",
+            f"{scope_prefix}Total recorded income: ${total_in:,.2f} across {len(income)} transactions.",
             warning,
         )
 
     return _with_notice(
-        f"[Offline Assistant] {len(work)} transactions recorded: "
+        f"[Offline Assistant] {scope_prefix}{len(scoped)} transactions recorded: "
         f"Income ${total_in:,.2f}, Expenses ${total_out:,.2f}, Net ${net:,.2f}. "
-        "Try asking about a specific category, account, monthly trend, or top expenses.",
+        "Try asking about a specific category, account, merchant, month (YYYY-MM), transfers, or top expenses.",
         warning,
     )
 
 
 def detect_unusual_spending(df: pd.DataFrame) -> str:
-    """Detect statistical expense outliers and potential duplicate charges."""
+    """Detect robust expense outliers and potential duplicate charges."""
     if df is None or df.empty:
         return "No transactions found."
 
@@ -666,17 +1086,32 @@ def detect_unusual_spending(df: pd.DataFrame) -> str:
     if expenses.empty:
         return "No expense records to analyze."
 
-    stats = expenses.groupby("Category")["Amount"].agg(["count", "mean", "std"]).fillna(0)
-    flagged: list[tuple[pd.Series, float]] = []
+    stats: dict[str, tuple[int, float, float]] = {}
+    for category, amounts in expenses.groupby("Category")["Amount"]:
+        values = amounts.astype(float)
+        median = float(values.median())
+        mad = float((values - median).abs().median())
+        stats[str(category)] = (len(values), median, mad)
 
+    flagged: list[tuple[pd.Series, float]] = []
     for _, row in expenses.iterrows():
-        cat = row.get("Category")
+        cat = str(row.get("Category"))
         amount = float(row.get("Amount", 0))
-        if cat in stats.index and stats.loc[cat, "count"] >= 3:
-            mean_val = float(stats.loc[cat, "mean"])
-            std_val = float(stats.loc[cat, "std"])
-            threshold = mean_val + (2.0 * std_val)
-            if std_val > 0 and amount > threshold:
+        count, median, mad = stats.get(cat, (0, 0.0, 0.0))
+        if count < 3:
+            continue
+        if mad > 0:
+            # Modified z-score: 0.6745 * (x - median) / MAD. The threshold is
+            # robust to a single large value, so it works with only 3-4 rows.
+            score = 0.6745 * (amount - median) / mad
+            threshold = median + (3.5 / 0.6745) * mad
+            if score > 3.5:
+                flagged.append((row, threshold))
+        else:
+            # With a zero MAD every normal value is identical. Fall back to a
+            # simple "3x median, at least $25 above it" rule.
+            threshold = max(3.0 * median, median + 25.0)
+            if amount > threshold:
                 flagged.append((row, threshold))
 
     # Detect potential duplicate expense rows (same date, category, account, amount)
@@ -690,7 +1125,7 @@ def detect_unusual_spending(df: pd.DataFrame) -> str:
 
     lines: list[str] = []
     if flagged:
-        lines.append("Statistical Outliers (> mean + 2*std in category):")
+        lines.append("Unusual Charges (robust outliers in category):")
         flagged.sort(key=lambda pair: float(pair[0]["Amount"]), reverse=True)
         for row, threshold in flagged[:8]:
             lines.append(
