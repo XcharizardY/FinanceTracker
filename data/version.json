@@ -1,5 +1,5 @@
 {
   "version": "1.3.0",
   "url": "https://github.com/XcharizardY/FinanceTracker",
-  "notes": "Moves live data to your user profile, adds daily/manual/pre-destructive backups and restore, makes save failures visible, fixes account renames across transfers and opening balances, protects the reserved Transfer category, hardens CSV import encoding, decimal-comma, currency, Arabic-Indic, and date handling, and makes App Lock changes crash-safe (new passwords need at least 8 characters). App Lock now offers a one-time password upgrade for older installs, and failed changes name the password that still works. Gemini defaults now use documented free-tier model IDs."
+  "notes": "Moves live data to your user profile, adds daily/manual/pre-destructive backups and restore, makes save failures visible, fixes account renames across transfers and opening balances, protects the reserved Transfer category, hardens CSV import encoding, decimal-comma, currency, Arabic-Indic, and date handling, and makes App Lock changes crash-safe (new passwords need at least 8 characters). App Lock now offers a one-time password upgrade for older installs, and failed changes name the password that still works. Gemini defaults now use documented free-tier model IDs and fall back across models when one is rate-limited."
 }

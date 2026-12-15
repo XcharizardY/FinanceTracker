@@ -335,3 +335,59 @@ def test_gemini_rest_fallback_formats_payload_and_extracts_text(
     body = captured["body"]
     assert body["systemInstruction"] == {"parts": [{"text": "Be concise."}]}
     assert [c["role"] for c in body["contents"]] == ["user", "model", "user"]
+
+
+def _fake_rest_with_quota(monkeypatch, tmp_path, exhausted: set[str]) -> list[str]:
+    config_path = tmp_path / "ai_config.json"
+    monkeypatch.setattr(ai_features, "CONFIG_PATH", str(config_path))
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestGeminiKey123456")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
+
+    def raise_missing_sdk(*args, **kwargs):
+        raise ImportError("google-genai not installed")
+
+    monkeypatch.setattr(ai_features, "_get_client_cached", raise_missing_sdk)
+
+    called_models: list[str] = []
+
+    def fake_rest(api_key, base_url, model, system_instruction, turns):
+        called_models.append(model)
+        if model in exhausted:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+        return "Fallback response"
+
+    monkeypatch.setattr(ai_features, "_generate_with_rest", fake_rest)
+    return called_models
+
+
+def test_gemini_quota_falls_back_to_next_model(tmp_path, monkeypatch) -> None:
+    called_models = _fake_rest_with_quota(
+        monkeypatch, tmp_path, {ai_features.DEFAULT_MODEL}
+    )
+
+    reply, warning = ai_features._call_chat_completion(
+        [{"role": "user", "content": "Coffee?"}]
+    )
+
+    assert reply == "Fallback response"
+    assert warning is None
+    assert called_models == [ai_features.DEFAULT_MODEL, ai_features.FALLBACK_MODELS[0]]
+
+
+def test_gemini_quota_warning_after_all_models_are_exhausted(
+    tmp_path, monkeypatch
+) -> None:
+    exhausted = {ai_features.DEFAULT_MODEL, *ai_features.FALLBACK_MODELS}
+    called_models = _fake_rest_with_quota(monkeypatch, tmp_path, exhausted)
+
+    reply, warning = ai_features._call_chat_completion(
+        [{"role": "user", "content": "Coffee?"}]
+    )
+
+    assert reply is None
+    assert warning == "API quota exceeded — switched to offline analytics."
+    assert called_models == [
+        ai_features.DEFAULT_MODEL,
+        *ai_features.FALLBACK_MODELS,
+    ]

@@ -526,6 +526,7 @@ def _call_chat_completion(
     candidates = [primary_model] + [m for m in FALLBACK_MODELS if m != primary_model]
 
     last_error: Exception | None = None
+    quota_exhausted = False
     for idx, model in enumerate(candidates):
         try:
             if client is not None:
@@ -544,12 +545,17 @@ def _call_chat_completion(
                 or "quota" in err_msg
                 or "resource_exhausted" in err_msg
             ):
+                quota_exhausted = True
+                if idx + 1 < len(candidates):
+                    continue
                 return None, "API quota exceeded — switched to offline analytics."
             # Only retry fallback models if the error looks model-specific
             if idx == 0 and ("model" in err_msg or "404" in err_msg or "not_found" in err_msg):
                 continue
             return None, f"API unavailable ({exc}) — using offline analytics."
 
+    if quota_exhausted:
+        return None, "API quota exceeded — switched to offline analytics."
     if last_error is not None:
         return None, f"API unavailable ({last_error}) — using offline analytics."
     return None, None
